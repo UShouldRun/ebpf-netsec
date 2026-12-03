@@ -12,8 +12,9 @@
  * - When `bpftool gen object` links them into fw.bpf.o, identical weak definitions merge
  * into one map, so XDP and the cgroup hooks share the same counters and ring buffer.
  *
- * * Each map below is a suggestion in a comment. Declare it as
+ * * Maps are declared as
  *   struct { __uint(type, ...); __uint(max_entries, ...); __type(key, ...); __type(value, ...); } name SEC(".maps") __weak;
+ * so `bpftool gen object` can merge the copies into one shared map set.
  */
 
 #include "maps.h"
@@ -21,37 +22,43 @@
 // ================# LAYER 1 #================
 
 /* fw_cidr: CIDR blocklist (layer 1)
- * Suggestion:
- *   type         BPF_MAP_TYPE_LPM_TRIE  // longest-prefix match on the source address
- *   map_flags    BPF_F_NO_PREALLOC      // required by LPM tries
- *   max_entries  FW_MAX_CIDR
- *   key          FwCidrKey
- *   value        FwRule                 // which rule matched
+ * Longest-prefix match on the source address. The LPM trie requires
+ * BPF_F_NO_PREALLOC, and the lookup key uses prefixlen = 32.
  */
+struct {
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __uint(max_entries, FW_MAX_CIDR);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, FwCidrKey);
+  __type(value, FwRule);
+} fw_cidr SEC(".maps") __weak;
 
-/* fw_ports: port/protocol denylist (layer 1)
- * Suggestion:
- *   type         BPF_MAP_TYPE_HASH  // exact match
- *   max_entries  FW_MAX_PORTS
- *   key          FwPortKey
- *   value        FwRule
- */
+/* fw_ports: port/protocol denylist (layer 1), exact match. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, FW_MAX_PORTS);
+  __type(key, FwPortKey);
+  __type(value, FwRule);
+} fw_ports SEC(".maps") __weak;
 
-/* fw_rate_cfg: rate limiter configuration (layer 1)
- * Suggestion:
- *   type         BPF_MAP_TYPE_ARRAY  // single slot, written by the controller
- *   max_entries  1
- *   key          u32
- *   value        FwRateCfg
- */
+/* fw_rate_cfg: rate limiter configuration (layer 1), single slot. */
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, u32);
+  __type(value, FwRateCfg);
+} fw_rate_cfg SEC(".maps") __weak;
 
-/* fw_rate: per-source rate state (layer 1)
- * Suggestion:
- *   type         BPF_MAP_TYPE_LRU_PERCPU_HASH  // LRU: spoofed floods can't fill it; per-CPU: no locks, limit is per CPU
- *   max_entries  FW_MAX_RATE
- *   key          u32                           // source address, network order
- *   value        FwRateState
+/* fw_rate: per-source token bucket (layer 1).
+ * LRU: a spoofed flood cannot fill the map permanently.
+ * Per-CPU: the hot path never takes a lock; the limit is per CPU.
  */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+  __uint(max_entries, FW_MAX_RATE);
+  __type(key, u32); /* source address, network order */
+  __type(value, FwRateState);
+} fw_rate SEC(".maps") __weak;
 
 // ================# LAYER 2 #================
 
@@ -73,28 +80,40 @@
 
 // ================# SHARED #================
 
-/* fw_counters: per-rule counters (both layers)
- * Suggestion:
- *   type         BPF_MAP_TYPE_PERCPU_ARRAY  // indexed by rule id, no contention
- *   max_entries  FW_MAX_RULES
- *   key          u32                        // rule id
- *   value        FwCounter
+/* fw_counters: per-rule counters (both layers).
+ * Per-CPU: indexed by rule id, no contention in the hot path.
  */
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FW_MAX_RULES);
+  __type(key, u32); /* rule id */
+  __type(value, FwCounter);
+} fw_counters SEC(".maps") __weak;
 
-/* fw_events: drop log to user space (both layers)
- * Suggestion:
- *   type         BPF_MAP_TYPE_RINGBUF
- *   max_entries  FW_RINGBUF_SIZE       // bytes, power of 2
- */
+/* fw_events: drop log to user space (both layers). */
+struct {
+  __uint(type, BPF_MAP_TYPE_RINGBUF);
+  __uint(max_entries, FW_RINGBUF_SIZE); /* bytes, power of 2 */
+} fw_events SEC(".maps") __weak;
 
 /* Shared helpers for both layers. */
 
 static __always_inline void fw_count(const u32 rule_id, const u32 s_bytes) {
-  /* TODO: account one hit (and its bytes) to the rule */
+  if (rule_id >= FW_MAX_RULES)
+    return;
+
+  u32 key = rule_id;
+  FwCounter *counter = bpf_map_lookup_elem(&fw_counters, &key);
+  if (counter == NULL)
+    return;
+
+  counter->packets += 1;
+  counter->bytes   += s_bytes;
 }
 
 static __always_inline void fw_log(const FwEvent* event) {
-  /* TODO: hand the event to user space without ever blocking the data path */
+  /* Non-blocking: returns -ENOSPC when the ring buffer is full. */
+  bpf_ringbuf_output(&fw_events, (void*)event, sizeof(*event), 0);
 }
 
 #endif // !__MAPS_BPF_H__

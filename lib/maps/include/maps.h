@@ -12,8 +12,6 @@
  * * Rules:
  * - Fixed-width types and explicit padding only: both compilers must agree on the layout.
  * - Hash keys are compared byte-for-byte, so pads must be zeroed before every lookup/update.
- *
- * * The struct bodies are suggestions in comments: pick the layouts, then fill them in.
  */
 
 #include "utils.h"
@@ -45,80 +43,65 @@ typedef struct fw_counter    FwCounter;
 typedef struct fw_event      FwEvent;
 
 struct fw_cidr_key {
-  /* Suggestion (LPM trie key):
-   *   u32
-   *     prefixlen,  // prefix length in bits; an LPM trie key must start with it
-   *     addr;       // IPv4 address, network order
-   */
+  u32 prefixlen; /* prefix length in bits; an LPM trie key must start with it */
+  u32 addr;      /* IPv4 address, network order (as read from struct iphdr) */
 };
 
 struct fw_port_key {
-  /* Suggestion:
-   *   u16 port;  // destination port, host order
-   *   u8
-   *     proto,   // IPPROTO_TCP / IPPROTO_UDP
-   *     pad;     // explicit padding, zeroed: hash keys compare byte-for-byte
-   */
+  u16 port;  /* destination port, host order */
+  u8  proto; /* IPPROTO_TCP / IPPROTO_UDP */
+  u8  pad;   /* explicit padding, zeroed: hash keys compare byte-for-byte */
 };
 
 struct fw_cgroup_key {
-  /* Suggestion:
-   *   u64 cgroup_id;  // workload identity: inode of its cgroup v2 directory
-   *   u16 port;       // destination port, host order
-   *   u8
-   *     proto,        // IPPROTO_TCP / IPPROTO_UDP
-   *     pad[5];       // explicit padding to 16 bytes, zeroed
-   */
+  u64 cgroup_id; /* workload identity: inode of its cgroup v2 directory */
+  u16 port;      /* destination port, host order */
+  u8  proto;     /* IPPROTO_TCP / IPPROTO_UDP */
+  u8  pad[5];    /* explicit padding to 16 bytes, zeroed */
 };
 
 struct fw_rule {
-  /* Suggestion (value of every rule map):
-   *   u32 id;  // rule index: which counter slot a match increments
-   */
+  u32 id; /* rule index: which counter slot a match increments */
 };
 
 struct fw_rate_cfg {
-  /* Suggestion (rate limiter configuration):
-   *   u64
-   *     rate,   // tokens added per second
-   *     burst;  // bucket capacity: the largest burst allowed
-   */
+  u64 rate;    /* tokens added per second (packets/s) */
+  u64 burst;   /* bucket capacity: the largest burst allowed */
+  u32 rule_id; /* counter slot for the rate rule */
+  u32 pad;     /* explicit padding */
 };
 
 struct fw_rate_state {
-  /* Suggestion (per-source token bucket):
-   *   u64
-   *     tokens,   // tokens left in this source's bucket
-   *     last_ns;  // time of the last refill (bpf_ktime_get_ns)
-   */
+  u64 tokens;  /* tokens left in this source's bucket */
+  u64 last_ns; /* time of the last refill (bpf_ktime_get_ns); 0 = uninitialised */
 };
 
 struct fw_counter {
-  /* Suggestion (per-rule, per-CPU):
-   *   u64
-   *     packets,  // packets that matched the rule
-   *     bytes;    // bytes of those packets
-   */
+  u64 packets; /* packets that matched the rule */
+  u64 bytes;   /* bytes of those packets */
 };
 
 struct fw_event {
-  /* Suggestion (one drop log record):
-   *   u64
-   *     ts_ns,      // when the drop happened
-   *     cgroup_id;  // workload that was denied (0 on layer 1)
-   *   u32
-   *     rule_id,    // rule that matched
-   *     saddr,      // source address, network order
-   *     daddr;      // destination address, network order
-   *   u16
-   *     sport,      // source port, host order
-   *     dport;      // destination port, host order
-   *   u8
-   *     proto,      // IPPROTO_*
-   *     reason,     // FwReason: which check dropped it
-   *     pad[6];     // explicit padding to 40 bytes
-   */
+  u64 ts_ns;     /* when the drop happened */
+  u64 cgroup_id; /* workload that was denied (0 on layer 1) */
+  u32 rule_id;   /* rule that matched */
+  u32 saddr;     /* source address, network order */
+  u32 daddr;     /* destination address, network order */
+  u16 sport;     /* source port, host order */
+  u16 dport;     /* destination port, host order */
+  u8  proto;     /* IPPROTO_* */
+  u8  reason;    /* FwReason: which check dropped it */
+  u8  pad[6];    /* explicit padding to 40 bytes */
 };
+
+/* Both compilers must agree byte for byte; a drift here silently corrupts
+ * lookups (hash keys) or the ring buffer records. */
+_Static_assert(sizeof(struct fw_cidr_key) == 8,   "FwCidrKey ABI changed");
+_Static_assert(sizeof(struct fw_port_key) == 4,   "FwPortKey ABI changed");
+_Static_assert(sizeof(struct fw_rate_cfg) == 24,  "FwRateCfg ABI changed");
+_Static_assert(sizeof(struct fw_rate_state) == 16, "FwRateState ABI changed");
+_Static_assert(sizeof(struct fw_counter) == 16,   "FwCounter ABI changed");
+_Static_assert(sizeof(struct fw_event) == 40,     "FwEvent ABI changed");
 
 #ifndef __bpf__
 
