@@ -17,8 +17,13 @@
 
 #include "maps.h"
 
-#define ETH_P_IP   0x0800 /* macros are not in vmlinux.h */
-#define ETH_P_IPV6 0x86DD
+#define ETH_P_IP          0x0800 /* macros are not in vmlinux.h */
+#define ETH_P_IPV6        0x86DD
+#define IP_FRAG_OFF_MASK  0x1FFF /* fragment offset bits (not the MF flag) */
+
+/* Dropped packets are sampled into the ring buffer: 1 in FW_LOG_SAMPLE.
+ * Must be a power of two; set to 1 to log every drop (useful for testing). */
+#define FW_LOG_SAMPLE     1024
 
 enum xdp_parse_result {
   XDP_PARSE_OK = 0,
@@ -31,16 +36,12 @@ typedef enum   xdp_parse_result XdpParseResult;
 typedef struct xdp_packet       XdpPacket;
 
 struct xdp_packet {
-  /* Suggestion (what the parser extracts for the checks):
-   *   u32
-   *     saddr,   // source address, network order
-   *     daddr,   // destination address, network order
-   *     s_pkt;   // packet size (data_end - data), for the byte counters
-   *   u16
-   *     sport,   // source port, host order (0 if not TCP/UDP)
-   *     dport;   // destination port, host order
-   *   u8 proto;  // IPPROTO_*
-   */
+  u32 saddr; /* source address, network order */
+  u32 daddr; /* destination address, network order */
+  u32 s_pkt; /* packet size (data_end - data), for the byte counters */
+  u16 sport; /* source port, host order (0 if not TCP/UDP) */
+  u16 dport; /* destination port, host order (0 if not TCP/UDP) */
+  u8  proto; /* IPPROTO_* */
 };
 
 #endif // !__XDP_H__
