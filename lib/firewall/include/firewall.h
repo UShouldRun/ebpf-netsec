@@ -40,18 +40,16 @@ typedef struct firewall      Firewall;
 typedef struct firewall_opts FirewallOpts;
 
 struct firewall_opts {
-  /* Suggestion (main.c is written against these; str8 not const so main can fill them in):
-   *   str8
-   *     ifname,          // XDP interface, e.g. "eth0"
-   *     cgroup_path,     // cgroup v2 parent, e.g. "/sys/fs/cgroup/fw.slice"
-   *     pin_dir;         // bpffs directory, STR8_NULL = don't pin
-   *   u32
-   *     s_cidr,          // CIDR map entries, 0 = FW_MAX_CIDR (the 1k/10k/100k runs)
-   *     s_ports,         // port map entries, 0 = FW_MAX_PORTS
-   *     s_rate,          // tracked sources, 0 = FW_MAX_RATE
-   *     s_cgroup;        // cgroup policy entries, 0 = FW_MAX_CGROUP
-   *   bool xdp_generic;  // SKB mode for veth / VMs (slower; state it in the benchmarks)
-   */
+  str8
+    ifname,      /* XDP interface, e.g. "eth0" */
+    cgroup_path, /* cgroup v2 parent, e.g. "/sys/fs/cgroup/fw.slice"; NULL = skip layer 2 */
+    pin_dir;     /* bpffs directory, STR8_NULL = don't pin */
+  u32
+    s_cidr,      /* CIDR map entries, 0 = FW_MAX_CIDR (the 1k/10k/100k runs) */
+    s_ports,     /* port map entries, 0 = FW_MAX_PORTS */
+    s_rate,      /* tracked sources, 0 = FW_MAX_RATE */
+    s_cgroup;    /* cgroup policy entries, 0 = FW_MAX_CGROUP */
+  bool xdp_generic; /* SKB mode for veth / VMs (slower; state it in the benchmarks) */
 };
 
 error8 firewall_open   (Firewall** fw, const FirewallOpts* opts);

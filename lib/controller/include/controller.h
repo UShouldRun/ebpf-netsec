@@ -37,13 +37,11 @@ struct ring_buffer; /* libbpf, opaque */
 typedef struct controller Controller;
 
 struct controller {
-  /* Suggestion:
-   *   Firewall* fw;                // the loaded firewall it drives
-   *   struct ring_buffer* events;  // consumer of the drop log
-   *   Arena* arena;                // rule-load scratch, reset after every load
-   *   u32 s_rules;                 // rules loaded = next rule id
-   *   volatile bool running;       // cleared by the signal handler (main.c uses it)
-   */
+  Firewall* fw;                /* the loaded firewall it drives */
+  struct ring_buffer* events;  /* consumer of the drop log */
+  Arena* arena;                /* rule-load scratch, reset after every load */
+  u32 s_rules;                 /* rules loaded = next rule id */
+  volatile bool running;       /* cleared by the signal handler (main.c uses it) */
 };
 
 error8 controller_init          (Controller* ctl, Firewall* fw);

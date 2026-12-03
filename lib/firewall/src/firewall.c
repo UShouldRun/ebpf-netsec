@@ -1,66 +1,303 @@
 #include "firewall_private.h"
 
+// ================# PRIVATE HELPERS #================
+
+/* Copy a str8 into a NUL-terminated path/ifname buffer. */
+static error8 __firewall_cstr(const str8 str, char* buf, const size_t s_buf) {
+  if (str.str == NULL || buf == NULL || s_buf == 0)
+    return FW_ERR_NULL;
+  if (str.s_str == 0 || str.s_str >= s_buf)
+    return FW_ERR_INVAL;
+
+  memcpy(buf, str.str, str.s_str);
+  buf[str.s_str] = '\0';
+  return FW_OK;
+}
+
+static error8 __firewall_pin_path(const Firewall* fw, const char* name, char* path, const size_t s_path) {
+  const int n = snprintf(path, s_path, "%.*s/%s",
+                         (int)fw->opts.pin_dir.s_str,
+                         (char*)fw->opts.pin_dir.str,
+                         name);
+  if (n < 0 || (size_t)n >= s_path)
+    return FW_ERR_PIN;
+  return FW_OK;
+}
+
 // ================# PUBLIC #================
 
 error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
   if (fw == NULL || opts == NULL)
     return FW_ERR_NULL;
 
-  /* TODO: create the firewall and load both layers into the kernel */
-  return FW_ERR_UNSUPPORTED;
+  *fw = NULL;
+
+  Firewall* f = calloc(1, sizeof(*f));
+  if (f == NULL)
+    return FW_ERR_NOMEM;
+
+  f->skel = fw_bpf__open();
+  if (f->skel == NULL) {
+    free(f);
+    return FW_ERR_BPF_OPEN;
+  }
+
+  f->ifindex   = 0;
+  f->cgroup_fd = -1;
+  f->opts      = *opts;
+
+  error8 err = __firewall_resize(f);
+  if (err != FW_OK) {
+    firewall_close(f);
+    return err;
+  }
+
+  /* The verifier runs here: every program in the linked object is checked. */
+  const int ret = fw_bpf__load(f->skel);
+  if (ret != 0) {
+    firewall_close(f);
+    /* -EPERM means the process lacks CAP_BPF; anything else is a load error. */
+    return ret == -EPERM ? FW_ERR_PERM : FW_ERR_BPF_LOAD;
+  }
+
+  *fw = f;
+  return FW_OK;
 }
 
 error8 firewall_attach(Firewall* fw) {
-  if (fw == NULL)
+  if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
 
-  /* TODO: attach both layers */
-  return FW_ERR_UNSUPPORTED;
+  error8 err = __firewall_attach_xdp(fw);
+  if (err != FW_OK)
+    return err;
+
+  err = __firewall_attach_cg(fw);
+  if (err != FW_OK) {
+    /* Layer 2 failed: do not leave a half-attached firewall behind. */
+    if (fw->xdp != NULL) {
+      bpf_link__destroy(fw->xdp);
+      fw->xdp = NULL;
+    } else if (fw->xdp_direct) {
+      bpf_xdp_detach(fw->ifindex, XDP_FLAGS_SKB_MODE, NULL);
+      fw->xdp_direct = false;
+    }
+    return err;
+  }
+
+  return FW_OK;
 }
 
 error8 firewall_pin(Firewall* fw) {
-  if (fw == NULL)
+  if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
-  /* TODO: make the firewall outlive the controller process */
-  return FW_ERR_UNSUPPORTED;
+
+  if (fw->opts.pin_dir.str == NULL || fw->opts.pin_dir.s_str == 0)
+    return FW_OK; /* pinning not requested */
+
+  char dir[PATH_MAX];
+  error8 err = __firewall_cstr(fw->opts.pin_dir, dir, sizeof(dir));
+  if (err != FW_OK)
+    return FW_ERR_PIN;
+
+  if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+    return __firewall_errno(-errno, FW_ERR_PIN);
+
+  struct bpf_map* maps[] = {
+    fw->skel->maps.fw_cidr,
+    fw->skel->maps.fw_ports,
+    fw->skel->maps.fw_rate_cfg,
+    fw->skel->maps.fw_rate,
+    fw->skel->maps.fw_counters,
+    fw->skel->maps.fw_events,
+  };
+
+  for (u64 i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+    if (maps[i] == NULL)
+      continue;
+    err = __firewall_pin_map(fw, maps[i]);
+    if (err != FW_OK)
+      return err;
+  }
+
+  /* A pinned link keeps the program attached after the controller exits.
+   * Generic (SKB) mode is attached without a bpf_link, so it cannot be pinned. */
+  struct { struct bpf_link* link; const char* name; } links[] = {
+    { fw->xdp,      "link_xdp" },
+    { fw->connect4, "link_connect4" },
+    { fw->bind4,    "link_bind4" },
+  };
+
+  for (u64 i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+    if (links[i].link == NULL)
+      continue;
+
+    char path[PATH_MAX];
+    err = __firewall_pin_path(fw, links[i].name, path, sizeof(path));
+    if (err != FW_OK)
+      return err;
+
+    const int ret = bpf_link__pin(links[i].link, path);
+    if (ret != 0 && ret != -EEXIST)
+      return __firewall_errno(ret, FW_ERR_PIN);
+  }
+
+  return FW_OK;
 }
 
 void firewall_close(Firewall* fw) {
   if (fw == NULL)
     return;
 
-  /* TODO: detach and release everything firewall_open/attach acquired */
+  if (fw->xdp != NULL)
+    bpf_link__destroy(fw->xdp);
+  else if (fw->xdp_direct)
+    bpf_xdp_detach(fw->ifindex, XDP_FLAGS_SKB_MODE, NULL);
+
+  if (fw->connect4 != NULL)
+    bpf_link__destroy(fw->connect4);
+  if (fw->bind4 != NULL)
+    bpf_link__destroy(fw->bind4);
+
+  if (fw->cgroup_fd >= 0)
+    close(fw->cgroup_fd);
+
+  if (fw->skel != NULL)
+    fw_bpf__destroy(fw->skel);
+
+  free(fw);
 }
 
 i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
-  if (fw == NULL)
+  if (fw == NULL || fw->skel == NULL)
     return -1;
 
-  /* TODO: expose the requested map to the controller */
-  (void)map;
-  return -1;
+  struct bpf_map* m = NULL;
+
+  switch (map) {
+    case FW_MAP_CIDR:     m = fw->skel->maps.fw_cidr;     break;
+    case FW_MAP_PORTS:    m = fw->skel->maps.fw_ports;    break;
+    case FW_MAP_RATE_CFG: m = fw->skel->maps.fw_rate_cfg; break;
+    case FW_MAP_RATE:     m = fw->skel->maps.fw_rate;     break;
+    case FW_MAP_COUNTERS: m = fw->skel->maps.fw_counters; break;
+    case FW_MAP_EVENTS:   m = fw->skel->maps.fw_events;   break;
+    case FW_MAP_CG_CONNECT:
+    case FW_MAP_CG_BIND:
+    default:              return -1; /* layer 2 maps are not declared yet */
+  }
+
+  return m == NULL ? -1 : bpf_map__fd(m);
 }
 
 // ================# PRIVATE #================
 
 error8 __firewall_resize(Firewall* fw) {
-  /* TODO: apply the requested map sizes before load */
-  return FW_ERR_UNSUPPORTED;
+  if (fw == NULL || fw->skel == NULL)
+    return FW_ERR_NULL;
+
+  /* max_entries is fixed when the map is created, so this must run before load. */
+  struct { struct bpf_map* map; u32 s_entries; } maps[] = {
+    { fw->skel->maps.fw_cidr, fw->opts.s_cidr  ? fw->opts.s_cidr  : FW_MAX_CIDR  },
+    { fw->skel->maps.fw_ports, fw->opts.s_ports ? fw->opts.s_ports : FW_MAX_PORTS },
+    { fw->skel->maps.fw_rate, fw->opts.s_rate  ? fw->opts.s_rate  : FW_MAX_RATE  },
+  };
+
+  for (u64 i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+    if (maps[i].map == NULL)
+      return FW_ERR_BPF_RESIZE;
+
+    if (bpf_map__set_max_entries(maps[i].map, maps[i].s_entries) != 0)
+      return FW_ERR_BPF_RESIZE;
+  }
+
+  return FW_OK;
 }
 
 error8 __firewall_attach_xdp(Firewall* fw) {
-  /* TODO: attach layer 1 to the interface */
-  return FW_ERR_UNSUPPORTED;
+  if (fw == NULL || fw->skel == NULL)
+    return FW_ERR_NULL;
+
+  char ifname[IF_NAMESIZE];
+  if (__firewall_cstr(fw->opts.ifname, ifname, sizeof(ifname)) != FW_OK)
+    return FW_ERR_IFINDEX;
+
+  const unsigned int ifindex = if_nametoindex(ifname);
+  if (ifindex == 0)
+    return FW_ERR_IFINDEX;
+
+  fw->ifindex = (i32)ifindex;
+
+  const int prog_fd = bpf_program__fd(fw->skel->progs.fw_xdp);
+  if (prog_fd < 0)
+    return FW_ERR_XDP_ATTACH;
+
+  if (fw->opts.xdp_generic) {
+    /* bpf_program__attach_xdp() has no mode flags, so generic mode needs the
+     * low-level netlink API. It returns no bpf_link, hence xdp_direct. */
+    const int err = bpf_xdp_attach(fw->ifindex, prog_fd, XDP_FLAGS_SKB_MODE, NULL);
+    if (err != 0)
+      return __firewall_errno(err, FW_ERR_XDP_ATTACH);
+
+    fw->xdp_direct = true;
+    return FW_OK;
+  }
+
+  fw->xdp = bpf_program__attach_xdp(fw->skel->progs.fw_xdp, fw->ifindex);
+  if (libbpf_get_error(fw->xdp) != 0) {
+    fw->xdp = NULL;
+    return FW_ERR_XDP_ATTACH;
+  }
+
+  return FW_OK;
 }
 
 error8 __firewall_attach_cg(Firewall* fw) {
-  /* TODO: attach layer 2 to the cgroup */
-  return FW_ERR_UNSUPPORTED;
+  if (fw == NULL || fw->skel == NULL)
+    return FW_ERR_NULL;
+
+  /* Layer 2 is optional while only Layer 1 is implemented. */
+  if (fw->opts.cgroup_path.str == NULL || fw->opts.cgroup_path.s_str == 0)
+    return FW_OK;
+
+  char path[PATH_MAX];
+  if (__firewall_cstr(fw->opts.cgroup_path, path, sizeof(path)) != FW_OK)
+    return FW_ERR_CGROUP_OPEN;
+
+  const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0)
+    return __firewall_errno(-errno, FW_ERR_CGROUP_OPEN);
+
+  fw->cgroup_fd = fd;
+
+  fw->connect4 = bpf_program__attach_cgroup(fw->skel->progs.fw_connect4, fd);
+  if (libbpf_get_error(fw->connect4) != 0) {
+    fw->connect4 = NULL;
+    return FW_ERR_CGROUP_ATTACH;
+  }
+
+  fw->bind4 = bpf_program__attach_cgroup(fw->skel->progs.fw_bind4, fd);
+  if (libbpf_get_error(fw->bind4) != 0) {
+    fw->bind4 = NULL;
+    return FW_ERR_CGROUP_ATTACH;
+  }
+
+  return FW_OK;
 }
 
 error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
-  /* TODO: pin one map under the pin directory */
-  return FW_ERR_UNSUPPORTED;
+  if (fw == NULL || map == NULL)
+    return FW_ERR_NULL;
+
+  char path[PATH_MAX];
+  error8 err = __firewall_pin_path(fw, bpf_map__name(map), path, sizeof(path));
+  if (err != FW_OK)
+    return err;
+
+  const int ret = bpf_map__pin(map, path);
+  if (ret != 0 && ret != -EEXIST)
+    return __firewall_errno(ret, FW_ERR_PIN);
+
+  return FW_OK;
 }
 
 error8 __firewall_errno(const i32 err, const error8 fallback) {

@@ -5,8 +5,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <net/if.h>
+
+#include <linux/if_link.h> /* XDP_FLAGS_SKB_MODE */
 
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
@@ -22,17 +27,16 @@
  */
 
 struct firewall {
-  /* Suggestion:
-   *   struct fw_bpf* skel;  // generated skeleton: programs and maps
-   *   struct bpf_link
-   *     *xdp,               // layer 1 attachment
-   *     *connect4,          // layer 2 attachments
-   *     *bind4;
-   *   i32
-   *     ifindex,            // interface XDP is attached to
-   *     cgroup_fd;          // cgroup the hooks are attached to
-   *   FirewallOpts opts;    // copy of the options it was opened with
-   */
+  struct fw_bpf* skel; /* generated skeleton: programs and maps */
+  struct bpf_link
+    *xdp,              /* layer 1 attachment (native mode) */
+    *connect4,         /* layer 2 attachments */
+    *bind4;
+  i32
+    ifindex,           /* interface XDP is attached to */
+    cgroup_fd;         /* cgroup the hooks are attached to */
+  bool xdp_direct;     /* generic mode: attached with bpf_xdp_attach, no bpf_link */
+  FirewallOpts opts;   /* copy of the options it was opened with */
 };
 
 error8 __firewall_resize      (Firewall* fw);                   /* bpf_map__set_max_entries, before load */
