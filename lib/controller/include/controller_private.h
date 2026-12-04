@@ -29,7 +29,10 @@ enum rule_kind {
 
 typedef enum rule_kind RuleKind;
 
+error8 __controller_parse_file   (Controller* ctl, const u8* buf, const u64 s_buf, u32* s_rules);
 error8 __controller_parse_line   (Controller* ctl, const str8 line, const u32 rule_id);
+error8 __controller_sweep        (Controller* ctl, const FwMap map); /* delete entries of older loads */
+error8 __controller_reset_counters (Controller* ctl, const u32 s_rules);
 
 error8 __controller_rule_cidr    (Controller* ctl, const vector(str8)* args, const u32 rule_id);
 error8 __controller_rule_port    (Controller* ctl, const vector(str8)* args, const u32 rule_id);

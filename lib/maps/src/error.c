@@ -27,6 +27,7 @@ static const str8 error_strs[FW_ERR_MAX] = {
   [FW_ERR_CGROUP_OPEN]    = ERROR_STR("cannot open cgroup"),
   [FW_ERR_CGROUP_ATTACH]  = ERROR_STR("cannot attach cgroup program"),
   [FW_ERR_PIN]            = ERROR_STR("cannot pin to bpffs"),
+  [FW_ERR_XDP_MODE]       = ERROR_STR("driver has no native xdp (use -g for generic mode)"),
 
   [FW_ERR_MAP_UPDATE]     = ERROR_STR("map update failed"),
   [FW_ERR_MAP_LOOKUP]     = ERROR_STR("map lookup failed"),

@@ -38,6 +38,8 @@ static const char* __controller_reason(const u8 reason) {
     case FW_REASON_CIDR: return "cidr";
     case FW_REASON_PORT: return "port";
     case FW_REASON_RATE: return "rate";
+    case FW_REASON_CONNECT: return "connect";
+    case FW_REASON_BIND: return "bind";
     default:             return "unknown";
   }
 }
@@ -96,12 +98,6 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
   }
   rewind(file);
 
-  if (s_file == 0) {
-    fclose(file);
-    ctl->s_rules = 0;
-    return FW_OK;
-  }
-
   /* arena_alloc refuses a single allocation larger than the arena. */
   const u64 s_need = (u64)s_file + 1;
   if (arena_get_size(ctl->arena) < s_need) {
@@ -125,6 +121,52 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
   fclose(file);
   buf[s_read] = '\0';
 
+  /* Pass 1: validate everything, touch nothing. A bad file keeps the old policy. */
+  u32 s_rules = 0;
+  ctl->dry_run = true;
+  error8 err = __controller_parse_file(ctl, buf, s_read, &s_rules);
+  ctl->dry_run = false;
+  if (err != FW_OK)
+    return err;
+
+  if (s_rules > firewall_map_max(ctl->fw, FW_MAP_COUNTERS))
+    return FW_ERR_RULE_TOO_MANY;
+
+  /* Rule ids are line positions: after a reload an id may name another rule. */
+  err = __controller_reset_counters(ctl, ctl->s_rules);
+  if (err != FW_OK)
+    return err;
+
+  /* Pass 2: write the new generation over the old one, then sweep the old. */
+  ctl->gen++;
+  err = __controller_parse_file(ctl, buf, s_read, &s_rules);
+  if (err != FW_OK)
+    return err;
+  ctl->s_rules = s_rules;
+
+  const FwMap swept[] = { FW_MAP_CIDR, FW_MAP_PORTS };
+  for (u64 i = 0; i < sizeof(swept) / sizeof(swept[0]); i++) {
+    err = __controller_sweep(ctl, swept[i]);
+    if (err != FW_OK)
+      return err;
+  }
+
+  /* No `rate` line in this load: disable the limiter (rate 0 = off). */
+  const i32 fd_rate = firewall_map_fd(ctl->fw, FW_MAP_RATE_CFG);
+  const u32 zero = 0;
+  FwRateCfg cfg = {0};
+  if (fd_rate < 0 || bpf_map_lookup_elem(fd_rate, &zero, &cfg) != 0)
+    return FW_ERR_MAP_LOOKUP;
+  if (cfg.gen != ctl->gen) {
+    const FwRateCfg off = { .gen = ctl->gen };
+    if (bpf_map_update_elem(fd_rate, &zero, &off, BPF_ANY) != 0)
+      return FW_ERR_MAP_UPDATE;
+  }
+
+  return FW_OK;
+}
+
+error8 __controller_parse_file(Controller* ctl, const u8* buf, const u64 s_read, u32* s_rules) {
   u32 rule_id = 0;
   u64 pos = 0;
 
@@ -153,11 +195,11 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
     while (end > start && (buf[end - 1] == ' ' || buf[end - 1] == '\t' || buf[end - 1] == '\r'))
       end--;
 
-    const str8 line = string8_create(end - start, buf + start);
+    const str8 line = string8_create(end - start, (u8*)buf + start);
     if (line.s_str == 0 || line.str[0] == '#')
       continue;
 
-    if (rule_id >= FW_MAX_RULES)
+    if (rule_id == UINT32_MAX)
       return FW_ERR_RULE_TOO_MANY;
 
     const error8 err = __controller_parse_line(ctl, line, rule_id);
@@ -167,7 +209,7 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
     rule_id++;
   }
 
-  ctl->s_rules = rule_id;
+  *s_rules = rule_id;
   return FW_OK;
 }
 
@@ -179,11 +221,14 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
   if (fd < 0)
     return FW_ERR_INVAL;
 
+  /* Only rules that matched: a 100k-rule load would otherwise print 100k lines. */
   for (u32 rule_id = 0; rule_id < ctl->s_rules; rule_id++) {
     FwCounter counter = {0};
     const error8 err = maps_counter_sum(fd, rule_id, &counter);
     if (err != FW_OK)
       return err;
+    if (counter.packets == 0)
+      continue;
 
     fprintf(file, "rule %u: %llu packets, %llu bytes\n",
             rule_id,
@@ -191,6 +236,14 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
             (unsigned long long)counter.bytes);
   }
 
+  FwCounter lost = {0};
+  const error8 err = maps_counter_sum(firewall_map_fd(ctl->fw, FW_MAP_STATS), FW_STAT_RB_LOST, &lost);
+  if (err != FW_OK)
+    return err;
+
+  fprintf(file, "drop log: %llu events lost (ring buffer full)\n",
+          (unsigned long long)lost.packets);
+  fflush(file);
   return FW_OK;
 }
 
@@ -285,11 +338,14 @@ error8 __controller_rule_cidr(Controller* ctl, const vector(str8)* args, const u
   if (err != FW_OK)
     return err;
 
+  if (ctl->dry_run)
+    return FW_OK;
+
   const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_CIDR);
   if (fd < 0)
     return FW_ERR_INVAL;
 
-  const FwRule rule = { .id = rule_id };
+  const FwRule rule = { .id = rule_id, .gen = ctl->gen };
   if (bpf_map_update_elem(fd, &key, &rule, BPF_ANY) != 0)
     return FW_ERR_MAP_UPDATE;
 
@@ -312,12 +368,15 @@ error8 __controller_rule_port(Controller* ctl, const vector(str8)* args, const u
   if (port > 65535)
     return FW_ERR_RULE_BAD_PORT;
 
+  if (ctl->dry_run)
+    return FW_OK;
+
   const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_PORTS);
   if (fd < 0)
     return FW_ERR_INVAL;
 
   const FwPortKey key  = { .port = (u16)port, .proto = proto, .pad = 0 };
-  const FwRule    rule = { .id = rule_id };
+  const FwRule    rule = { .id = rule_id, .gen = ctl->gen };
 
   if (bpf_map_update_elem(fd, &key, &rule, BPF_ANY) != 0)
     return FW_ERR_MAP_UPDATE;
@@ -343,6 +402,9 @@ error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u
   if (rate == 0 || burst == 0)
     return FW_ERR_RULE_SYNTAX;
 
+  if (ctl->dry_run)
+    return FW_OK;
+
   const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_RATE_CFG);
   if (fd < 0)
     return FW_ERR_INVAL;
@@ -352,7 +414,7 @@ error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u
     .rate    = rate,
     .burst   = burst,
     .rule_id = rule_id,
-    .pad     = 0,
+    .gen     = ctl->gen,
   };
 
   if (bpf_map_update_elem(fd, &zero, &cfg, BPF_ANY) != 0)
@@ -371,6 +433,57 @@ error8 __controller_rule_bind(Controller* ctl, const vector(str8)* args, const u
   /* Layer 2 maps (fw_cg_bind) are not declared yet. */
   (void)ctl; (void)args; (void)rule_id;
   return FW_ERR_UNSUPPORTED;
+}
+
+error8 __controller_sweep(Controller* ctl, const FwMap map) {
+  const i32 fd = firewall_map_fd(ctl->fw, map);
+  if (fd < 0)
+    return FW_ERR_INVAL;
+
+  /* Big enough for any rule-map key (FwCidrKey 8 bytes, FwPortKey 4). */
+  u8 key[16] = {0};
+  u8 next[16] = {0};
+
+  /* Fetch the next key before deleting the current one: get_next_key on a
+   * deleted key restarts from the first entry. */
+  bool have = bpf_map_get_next_key(fd, NULL, key) == 0;
+  while (have) {
+    have = bpf_map_get_next_key(fd, key, next) == 0;
+
+    FwRule rule = {0};
+    if (bpf_map_lookup_elem(fd, key, &rule) == 0 && rule.gen != ctl->gen)
+      if (bpf_map_delete_elem(fd, key) != 0 && errno != ENOENT)
+        return FW_ERR_MAP_UPDATE;
+
+    memcpy(key, next, sizeof(key));
+  }
+
+  return FW_OK;
+}
+
+error8 __controller_reset_counters(Controller* ctl, const u32 s_rules) {
+  if (s_rules == 0)
+    return FW_OK;
+
+  const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_COUNTERS);
+  const u32 s_values = maps_percpu_size(sizeof(FwCounter));
+  if (fd < 0 || s_values == 0)
+    return FW_ERR_INVAL;
+
+  void* zeros = calloc(1, s_values);
+  if (zeros == NULL)
+    return FW_ERR_NOMEM;
+
+  error8 err = FW_OK;
+  for (u32 rule_id = 0; rule_id < s_rules; rule_id++) {
+    if (bpf_map_update_elem(fd, &rule_id, zeros, BPF_ANY) != 0) {
+      err = FW_ERR_MAP_UPDATE;
+      break;
+    }
+  }
+
+  free(zeros);
+  return err;
 }
 
 error8 __controller_cgroup_id(const str8 path, u64* cgroup_id) {

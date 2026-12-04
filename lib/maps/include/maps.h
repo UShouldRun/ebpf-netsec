@@ -16,7 +16,7 @@
 
 #include "utils.h"
 
-#define FW_MAX_RULES    1024         /* counter slots, indexed by rule id */
+#define FW_MAX_RULES    1024         /* counter slots, indexed by rule id; resized at open to fit every rule map */
 #define FW_MAX_CIDR     1024         /* resized at open: 1k / 10k / 100k */
 #define FW_MAX_PORTS    1024
 #define FW_MAX_RATE     65536        /* tracked sources (LRU-evicted) */
@@ -30,6 +30,12 @@ enum fw_reason {
   FW_REASON_RATE,
   FW_REASON_CONNECT,                 /* layer 2 */
   FW_REASON_BIND
+};
+
+/* fw_stats slots: firewall-wide counters that belong to no rule. */
+enum fw_stat {
+  FW_STAT_RB_LOST = 0,               /* drop-log events lost: ring buffer full */
+  FW_STAT_COUNT                      /* keep last */
 };
 
 typedef enum   fw_reason     FwReason;
@@ -61,14 +67,15 @@ struct fw_cgroup_key {
 };
 
 struct fw_rule {
-  u32 id; /* rule index: which counter slot a match increments */
+  u32 id;  /* rule index: which counter slot a match increments */
+  u32 gen; /* controller load generation: entries of an older load are swept on reload */
 };
 
 struct fw_rate_cfg {
   u64 rate;    /* tokens added per second (packets/s) */
   u64 burst;   /* bucket capacity: the largest burst allowed */
   u32 rule_id; /* counter slot for the rate rule */
-  u32 pad;     /* explicit padding */
+  u32 gen;     /* controller load generation (rate 0 = disabled) */
 };
 
 struct fw_rate_state {
@@ -98,6 +105,7 @@ struct fw_event {
  * lookups (hash keys) or the ring buffer records. */
 _Static_assert(sizeof(struct fw_cidr_key) == 8,   "FwCidrKey ABI changed");
 _Static_assert(sizeof(struct fw_port_key) == 4,   "FwPortKey ABI changed");
+_Static_assert(sizeof(struct fw_rule) == 8,       "FwRule ABI changed");
 _Static_assert(sizeof(struct fw_rate_cfg) == 24,  "FwRateCfg ABI changed");
 _Static_assert(sizeof(struct fw_rate_state) == 16, "FwRateState ABI changed");
 _Static_assert(sizeof(struct fw_counter) == 16,   "FwCounter ABI changed");

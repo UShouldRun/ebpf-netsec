@@ -32,6 +32,7 @@ enum fw_map {
   FW_MAP_CG_BIND,
   FW_MAP_COUNTERS,
   FW_MAP_EVENTS,
+  FW_MAP_STATS,
   FW_MAP_COUNT /* keep last */
 };
 
@@ -49,7 +50,8 @@ struct firewall_opts {
     s_ports,     /* port map entries, 0 = FW_MAX_PORTS */
     s_rate,      /* tracked sources, 0 = FW_MAX_RATE */
     s_cgroup;    /* cgroup policy entries, 0 = FW_MAX_CGROUP */
-  bool xdp_generic; /* SKB mode for veth / VMs (slower; state it in the benchmarks) */
+  bool xdp_generic; /* SKB mode for veth / VMs (slower; state it in the benchmarks).
+                     * false = native only: attach fails instead of silently falling back. */
 };
 
 error8 firewall_open   (Firewall** fw, const FirewallOpts* opts);
@@ -58,5 +60,6 @@ error8 firewall_pin    (Firewall* fw);
 void   firewall_close  (Firewall* fw);
 
 i32    firewall_map_fd (const Firewall* fw, const FwMap map);
+u32    firewall_map_max(const Firewall* fw, const FwMap map); /* max_entries, 0 if unknown */
 
 #endif // !__FIREWALL_H__

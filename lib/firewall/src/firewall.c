@@ -109,6 +109,7 @@ error8 firewall_pin(Firewall* fw) {
     fw->skel->maps.fw_rate_cfg,
     fw->skel->maps.fw_rate,
     fw->skel->maps.fw_counters,
+    fw->skel->maps.fw_stats,
     fw->skel->maps.fw_events,
   };
 
@@ -168,9 +169,9 @@ void firewall_close(Firewall* fw) {
   free(fw);
 }
 
-i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
+static struct bpf_map* __firewall_map(const Firewall* fw, const FwMap map) {
   if (fw == NULL || fw->skel == NULL)
-    return -1;
+    return NULL;
 
   struct bpf_map* m = NULL;
 
@@ -181,12 +182,23 @@ i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
     case FW_MAP_RATE:     m = fw->skel->maps.fw_rate;     break;
     case FW_MAP_COUNTERS: m = fw->skel->maps.fw_counters; break;
     case FW_MAP_EVENTS:   m = fw->skel->maps.fw_events;   break;
+    case FW_MAP_STATS:    m = fw->skel->maps.fw_stats;    break;
     case FW_MAP_CG_CONNECT:
     case FW_MAP_CG_BIND:
-    default:              return -1; /* layer 2 maps are not declared yet */
+    default:              return NULL; /* layer 2 maps are not declared yet */
   }
 
+  return m;
+}
+
+i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
+  struct bpf_map* m = __firewall_map(fw, map);
   return m == NULL ? -1 : bpf_map__fd(m);
+}
+
+u32 firewall_map_max(const Firewall* fw, const FwMap map) {
+  struct bpf_map* m = __firewall_map(fw, map);
+  return m == NULL ? 0 : bpf_map__max_entries(m);
 }
 
 // ================# PRIVATE #================
@@ -195,11 +207,23 @@ error8 __firewall_resize(Firewall* fw) {
   if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
 
+  const u64
+    s_cidr   = fw->opts.s_cidr   ? fw->opts.s_cidr   : FW_MAX_CIDR,
+    s_ports  = fw->opts.s_ports  ? fw->opts.s_ports  : FW_MAX_PORTS,
+    s_cgroup = fw->opts.s_cgroup ? fw->opts.s_cgroup : FW_MAX_CGROUP;
+
+  /* Every rule owns one counter slot, so the counters must hold as many rules
+   * as the rule maps can: cidr + port + connect + bind + the single rate rule. */
+  const u64 s_counters = s_cidr + s_ports + s_cgroup + s_ports + 1;
+  if (s_counters > UINT32_MAX)
+    return FW_ERR_BPF_RESIZE;
+
   /* max_entries is fixed when the map is created, so this must run before load. */
   struct { struct bpf_map* map; u32 s_entries; } maps[] = {
-    { fw->skel->maps.fw_cidr, fw->opts.s_cidr  ? fw->opts.s_cidr  : FW_MAX_CIDR  },
-    { fw->skel->maps.fw_ports, fw->opts.s_ports ? fw->opts.s_ports : FW_MAX_PORTS },
-    { fw->skel->maps.fw_rate, fw->opts.s_rate  ? fw->opts.s_rate  : FW_MAX_RATE  },
+    { fw->skel->maps.fw_cidr,     (u32)s_cidr  },
+    { fw->skel->maps.fw_ports,    (u32)s_ports },
+    { fw->skel->maps.fw_rate,     fw->opts.s_rate ? fw->opts.s_rate : FW_MAX_RATE },
+    { fw->skel->maps.fw_counters, (u32)s_counters },
   };
 
   for (u64 i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
@@ -246,6 +270,15 @@ error8 __firewall_attach_xdp(Firewall* fw) {
   if (libbpf_get_error(fw->xdp) != 0) {
     fw->xdp = NULL;
     return FW_ERR_XDP_ATTACH;
+  }
+
+  /* A link attach without mode flags silently falls back to generic mode when
+   * the driver has no native XDP; benchmarks must know, so refuse it. */
+  LIBBPF_OPTS(bpf_xdp_query_opts, query);
+  if (bpf_xdp_query(fw->ifindex, 0, &query) != 0 || query.attach_mode != XDP_ATTACHED_DRV) {
+    bpf_link__destroy(fw->xdp);
+    fw->xdp = NULL;
+    return FW_ERR_XDP_MODE;
   }
 
   return FW_OK;

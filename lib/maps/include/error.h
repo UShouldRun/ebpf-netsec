@@ -32,6 +32,7 @@ enum fw_error {
   FW_ERR_CGROUP_OPEN,
   FW_ERR_CGROUP_ATTACH,
   FW_ERR_PIN,
+  FW_ERR_XDP_MODE,      /* driver has no native XDP */
 
   /* Maps */
   FW_ERR_MAP_UPDATE = 40,

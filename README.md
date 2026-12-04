@@ -115,11 +115,16 @@ are actually called end up in the binary.
 ### Run
 
 ```sh
-sudo build/fw -i <ifname> -c /sys/fs/cgroup/<slice> -r rules.conf [-p /sys/fs/bpf/fw] [-g]
+sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>]
 ```
 
-`-g` selects generic (SKB) XDP for veth/VMs. Rule file syntax is
-documented in `lib/controller/include/controller.h`.
+Without `-g` the XDP program attaches in native (driver) mode or fails;
+`-g` selects generic (SKB) mode for drivers without native XDP. Without
+`-c` only layer 1 runs. `kill -HUP` reloads the rule file (added and
+removed rules apply without reloading programs; a bad file keeps the old
+policy), `kill -USR1` prints the counters and the number of drop-log
+events lost to a full ring buffer. Rule file syntax is documented in
+`lib/controller/include/controller.h`.
 
 ## More on eBPF
 

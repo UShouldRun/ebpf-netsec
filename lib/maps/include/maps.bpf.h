@@ -90,6 +90,14 @@ struct {
   __type(value, FwCounter);
 } fw_counters SEC(".maps") __weak;
 
+/* fw_stats: firewall-wide counters (FwStat slots), per-CPU like fw_counters. */
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FW_STAT_COUNT);
+  __type(key, u32);
+  __type(value, FwCounter); /* packets = occurrences; bytes unused */
+} fw_stats SEC(".maps") __weak;
+
 /* fw_events: drop log to user space (both layers). */
 struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -99,9 +107,7 @@ struct {
 /* Shared helpers for both layers. */
 
 static __always_inline void fw_count(const u32 rule_id, const u32 s_bytes) {
-  if (rule_id >= FW_MAX_RULES)
-    return;
-
+  /* An out-of-range id makes the lookup return NULL: the array bounds-checks it. */
   u32 key = rule_id;
   FwCounter *counter = bpf_map_lookup_elem(&fw_counters, &key);
   if (counter == NULL)
@@ -112,8 +118,15 @@ static __always_inline void fw_count(const u32 rule_id, const u32 s_bytes) {
 }
 
 static __always_inline void fw_log(const FwEvent* event) {
-  /* Non-blocking: returns -ENOSPC when the ring buffer is full. */
-  bpf_ringbuf_output(&fw_events, (void*)event, sizeof(*event), 0);
+  /* Non-blocking: fails when the ring buffer is full. Count the loss so it
+   * is reported, not hidden. */
+  if (bpf_ringbuf_output(&fw_events, (void*)event, sizeof(*event), 0) == 0)
+    return;
+
+  u32 key = FW_STAT_RB_LOST;
+  FwCounter *lost = bpf_map_lookup_elem(&fw_stats, &key);
+  if (lost != NULL)
+    lost->packets += 1;
 }
 
 #endif // !__MAPS_BPF_H__

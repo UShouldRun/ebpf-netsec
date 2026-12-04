@@ -25,7 +25,15 @@
  * - connect <cgroup-path> <tcp|udp> <port>    layer 2, allow-list connect(2)
  * - bind    <tcp|udp> <port>                  layer 2, deny bind(2) on host service ports
  *
- * * Each rule gets a rule id (its index, < FW_MAX_RULES) that keys fw_counters.
+ * * Each rule gets a rule id (its index among the rules) that keys fw_counters;
+ * fw_counters is sized at open to hold as many rules as the rule maps can.
+ *
+ * * Reload (controller_load_rules again, e.g. on SIGHUP):
+ * - The whole file is parsed first; a bad file changes nothing and the old policy stays.
+ * - New entries are written over the old ones, then entries of the previous load are
+ * deleted, so removed rules stop matching and the maps are never empty in between.
+ * - A file without a `rate` line disables the rate limit. Counters restart from zero,
+ * since rule ids are line positions and may now name different rules.
  *
  * * Memory: one Arena holds the whole rule load (file buffer, split lines, tokens) and is
  * reset after it, so a reload (e.g. on SIGHUP) never grows the controller.
@@ -41,6 +49,8 @@ struct controller {
   struct ring_buffer* events;  /* consumer of the drop log */
   Arena* arena;                /* rule-load scratch, reset after every load */
   u32 s_rules;                 /* rules loaded = next rule id */
+  u32 gen;                     /* load generation, stamped on every map entry */
+  bool dry_run;                /* parse and validate only: the rule handlers skip map writes */
   volatile bool running;       /* cleared by the signal handler (main.c uses it) */
 };
 

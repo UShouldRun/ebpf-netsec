@@ -3,6 +3,7 @@
 #include <string.h>
 #include <signal.h>
 #include <getopt.h>
+#include <errno.h>
 
 #include "firewall.h"
 #include "controller.h"
@@ -11,14 +12,21 @@
  * @file main.c
  * @brief fw: two-layer eBPF firewall controller
  *
- * usage: fw -i <ifname> -c <cgroup-path> -r <rules> [-p <pin-dir>] [-g] [-n <s_cidr>]
+ * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>]
+ *
+ * Signals: SIGINT/SIGTERM stop, SIGHUP reloads the rule file, SIGUSR1 prints the counters.
  */
 
 static Controller ctl;
+static volatile sig_atomic_t want_reload = 0;
+static volatile sig_atomic_t want_dump   = 0;
 
 static void on_signal(i32 sig) {
-  (void)sig;
-  ctl.running = false;
+  switch (sig) {
+    case SIGHUP:  want_reload = 1;     break;
+    case SIGUSR1: want_dump   = 1;     break;
+    default:      ctl.running = false; break;
+  }
 }
 
 /* argv strings are NUL-terminated, so the str8 can still be handed to libc/libbpf */
@@ -28,9 +36,11 @@ static str8 arg_str8(char* arg) {
 
 static void usage(const str8 name) {
   fprintf(stderr,
-    "usage: %.*s -i <ifname> -c <cgroup-path> -r <rules> [-p <pin-dir>] [-g] [-n <s_cidr>]\n"
-    "  -g  generic (SKB) XDP mode\n"
-    "  -n  CIDR map size (benchmarks: 1000, 10000, 100000)\n",
+    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>]\n"
+    "  -c  cgroup v2 directory for layer 2 (omit to run layer 1 only)\n"
+    "  -g  generic (SKB) XDP mode; without it, native mode or fail\n"
+    "  -n  CIDR map size (benchmarks: 1000, 10000, 100000)\n"
+    "signals: HUP reloads the rules, USR1 prints the counters\n",
     STR8_FMT(name)
   );
 }
@@ -63,7 +73,14 @@ i32 main(i32 argc, char** argv) {
         break;
       }
       case 'n': {
-        opts.s_cidr = (u32)strtoul(optarg, NULL, 10);
+        char* end = NULL;
+        errno = 0;
+        const unsigned long n = strtoul(optarg, &end, 10);
+        if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-' || n == 0 || n > UINT32_MAX) {
+          fprintf(stderr, "fw: -n needs a positive integer, got '%s'\n", optarg);
+          return EXIT_FAILURE;
+        }
+        opts.s_cidr = (u32)n;
         break;
       }
       default: {
@@ -73,7 +90,7 @@ i32 main(i32 argc, char** argv) {
     }
   }
 
-  if (opts.ifname.str == NULL || opts.cgroup_path.str == NULL || rules.str == NULL) {
+  if (opts.ifname.str == NULL || rules.str == NULL) {
     usage(arg_str8(argv[0]));
     return EXIT_FAILURE;
   }
@@ -89,6 +106,11 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
+  fprintf(stderr, "fw: xdp on %.*s (%s mode), layer 2 %s\n",
+          STR8_FMT(opts.ifname),
+          opts.xdp_generic ? "generic" : "native",
+          opts.cgroup_path.str != NULL ? "on" : "off");
+
   err = firewall_pin(fw);
   if (err != FW_OK)
     goto fail;
@@ -103,11 +125,26 @@ i32 main(i32 argc, char** argv) {
 
   signal(SIGINT,  on_signal);
   signal(SIGTERM, on_signal);
+  signal(SIGHUP,  on_signal);
+  signal(SIGUSR1, on_signal);
 
   while (ctl.running) {
     err = controller_poll(&ctl, 100);
     if (err != FW_OK && err != FW_ERR_AGAIN)
       break;
+    err = FW_OK;
+
+    if (want_reload) {
+      want_reload = 0;
+      /* A bad file keeps the running policy: report it, don't exit. */
+      const error8 rerr = controller_load_rules(&ctl, rules);
+      fprintf(stderr, "fw: reload: %.*s\n", STR8_FMT(error_str(rerr)));
+    }
+
+    if (want_dump) {
+      want_dump = 0;
+      controller_dump_counters(&ctl, stdout);
+    }
   }
 
   controller_dump_counters(&ctl, stdout);
