@@ -204,6 +204,24 @@ The XDP parser reads the L4 ports with `bpf_xdp_load_bytes`: `ip + ihl`
 (a packet pointer plus a variable) is refused by the verifier without
 `CAP_PERFMON`.
 
+### Benchmark (M4)
+
+```sh
+sudo bench/run.sh            # ~15 min; -r runs, -d secs, -n "sizes", -h for all options
+```
+
+Needs `nft`, `bpftool`, `ethtool` and the `pktgen` module. `pktgen` floods
+60-byte UDP from a blocked source over a veth pair; the receive path runs in a
+threaded-NAPI kthread pinned to its own CPU, and its exact run time is the
+receive cost. Modes: no filter, nftables (netdev ingress hook, interval set)
+and `fw`, each at 1k, 10k and 100k CIDR rules. Output: `results.csv`,
+`summary.md` and `env.txt` under `build/bench-<time>/`.
+
+The run used in the report is kept in `results/m4-20261205/`. Per receive
+core, `fw` drops 2.71–2.73 Mpps against nftables' 2.19–2.02 Mpps (1.24–1.35×,
+widening with the rule count) at ~366 ns against 458–496 ns per packet. A veth
+pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
+
 ## More on eBPF
 
 A longer technical introduction — verifier internals, hook-by-hook
