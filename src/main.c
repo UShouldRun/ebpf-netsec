@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <getopt.h>
 #include <errno.h>
+#include <time.h>
 
 #include "firewall.h"
 #include "controller.h"
@@ -35,6 +36,15 @@ static void on_signal(i32 sig) {
 /* argv strings are NUL-terminated, so the str8 can still be handed to libc/libbpf */
 static str8 arg_str8(char* arg) {
   return string8_create(strlen(arg), (u8*)arg);
+}
+
+/* Rule loads are timed by the controller itself: benchmarks read the rule-update latency
+ * from the log instead of polling the maps from outside. */
+static f64 ms_since(const struct timespec start) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  return (f64)(now.tv_sec - start.tv_sec) * 1e3 + (f64)(now.tv_nsec - start.tv_nsec) / 1e6;
 }
 
 static void usage(const str8 name) {
@@ -134,10 +144,13 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
+  struct timespec t_load;
+  clock_gettime(CLOCK_MONOTONIC, &t_load);
   err = controller_load_rules(&ctl, rules);
   if (err != FW_OK)
     goto fail;
-  info_emitf("fw: %u rules loaded", ctl.s_rules);
+
+  info_emitf("fw: %u rules loaded in %.3f ms", ctl.s_rules, ms_since(t_load));
   journal_flush();
 
   signal(SIGINT,  on_signal);
@@ -154,11 +167,15 @@ i32 main(i32 argc, char** argv) {
     if (want_reload) {
       want_reload = 0;
       /* A bad file keeps the running policy: report it, don't exit. */
+      struct timespec t_reload;
+      clock_gettime(CLOCK_MONOTONIC, &t_reload);
       const error8 rerr = controller_load_rules(&ctl, rules);
+      const f64 ms = ms_since(t_reload);
+
       if (rerr == FW_OK)
-        info_emitf("fw: reload: %.*s (%u rules)", STR8_FMT(error_str(rerr)), ctl.s_rules);
+        info_emitf("fw: reload: %.*s (%u rules) in %.3f ms", STR8_FMT(error_str(rerr)), ctl.s_rules, ms);
       else
-        error_emitf("fw: reload: %.*s (%u rules)", STR8_FMT(error_str(rerr)), ctl.s_rules);
+        error_emitf("fw: reload: %.*s (%u rules) in %.3f ms", STR8_FMT(error_str(rerr)), ctl.s_rules, ms);
       journal_flush();
     }
 
