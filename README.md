@@ -94,7 +94,8 @@ Requires Linux ≥ 5.18 with BTF (`/sys/kernel/btf/vmlinux`) and cgroup v2
 `CAP_PERFMON`); developed on 6.8 (Ubuntu 24.04).
 
 ```sh
-sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev                 # Ubuntu
+sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev make gcc \
+  linux-tools-common linux-tools-$(uname -r)                                  # Ubuntu (bpftool)
 sudo dnf install clang llvm bpftool libbpf-devel elfutils-libelf-devel zlib-devel make gcc  # Fedora
 make            # → build/fw
 ```
@@ -221,6 +222,24 @@ The run used in the report is kept in `results/m4-20261205/`. Per receive
 core, `fw` drops 2.71–2.73 Mpps against nftables' 2.19–2.02 Mpps (1.24–1.35×,
 widening with the rule count) at ~366 ns against 458–496 ns per packet. A veth
 pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
+
+### Reproducibility on a fresh VM (M6)
+
+```sh
+sudo apt install qemu-system-x86 qemu-utils xorriso   # host, once
+vm/run.sh                                             # not root; needs /dev/kvm
+```
+
+Boots the official Ubuntu 24.04 cloud image with `git archive HEAD` on a
+cloud-init seed; inside, `vm/guest.sh` installs only what this README lists,
+runs `make`, M3, M5 and a short M4 (one run), writes the results to a second
+disk and powers off. Output: `build/vm/m6-<time>/results/` (a log and exit
+status per step, `environment.log`, the benchmark). Uncommitted changes are
+not part of the run.
+
+The tests also need `iproute2`, `iputils-ping`, `python3`, `nftables`,
+`ethtool` and `libcap2-bin` (`capsh`), and the benchmark the `pktgen`
+module (`linux-modules-extra-$(uname -r)` on kernels that do not ship it).
 
 ## More on eBPF
 
