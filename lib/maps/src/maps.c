@@ -41,7 +41,7 @@ error8 maps_cidr_parse(const str8 str, FwCidrKey* key) {
 
   errno = 0;
   char* end = NULL;
-  const unsigned long prefix = strtoul(slash + 1, &end, 10);
+  const u64 prefix = (u64)strtoul(slash + 1, &end, 10);
   if (errno != 0 || end == slash + 1 || *end != '\0' || prefix > 32)
     return FW_ERR_RULE_BAD_CIDR;
 
@@ -83,7 +83,7 @@ error8 maps_counter_sum(const i32 fd, const u32 rule_id, FwCounter* out) {
 
   /* A per-CPU map returns nr_cpus values, each padded to 8 bytes. */
   const u32 s_value = (u32)((sizeof(FwCounter) + 7u) & ~7u);
-  u8* values = calloc((size_t)nr_cpus, s_value);
+  u8* values = calloc((u64)nr_cpus, s_value);
   if (values == NULL)
     return FW_ERR_NOMEM;
 
@@ -95,7 +95,7 @@ error8 maps_counter_sum(const i32 fd, const u32 rule_id, FwCounter* out) {
 
   FwCounter total = {0};
   for (i32 cpu = 0; cpu < nr_cpus; cpu++) {
-    const FwCounter* counter = (const FwCounter*)(values + (size_t)cpu * s_value);
+    const FwCounter* counter = (const FwCounter*)(values + (u64)cpu * s_value);
     total.packets += counter->packets;
     total.bytes   += counter->bytes;
   }

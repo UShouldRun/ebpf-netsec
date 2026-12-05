@@ -1,6 +1,7 @@
 #ifndef __JOURNAL_PRIVATE_H__
 #define __JOURNAL_PRIVATE_H__
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <string.h>
 

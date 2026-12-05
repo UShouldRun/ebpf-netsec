@@ -94,7 +94,7 @@ i32 main(i32 argc, char** argv) {
       case 'n': {
         char* end = NULL;
         errno = 0;
-        const unsigned long n = strtoul(optarg, &end, 10);
+        const u64 n = (u64)strtoul(optarg, &end, 10);
         if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-' || n == 0 || n > UINT32_MAX) {
           fprintf(stderr, "fw: -n needs a positive integer, got '%s'\n", optarg); /* before the journal */
           return EXIT_FAILURE;

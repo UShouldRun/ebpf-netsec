@@ -119,8 +119,8 @@ i32 __journal_libbpf_print(enum libbpf_print_level level, const char* fmt, va_li
       cut   = s_str > JOURNAL_MSG_MAX ? s_str - JOURNAL_MSG_MAX : 0;
 
     logger_emitf(logger, log_level, __LINE__, __func__, __FILE__,
-                 "libbpf: [%llu bytes cut]\n%.*s",
-                 (unsigned long long)cut, (i32)(s_str - cut), (char*)msg.str + cut);
+                 "libbpf: [%" PRIu64 " bytes cut]\n%.*s",
+                 cut, (i32)(s_str - cut), (char*)msg.str + cut);
   }
 
   arena_destroy(scratch);

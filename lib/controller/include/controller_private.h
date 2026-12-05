@@ -4,6 +4,7 @@
 #include "controller.h"
 #include "journal.h"
 
+#include <inttypes.h>
 #include <string.h>
 #include <sys/stat.h>
 

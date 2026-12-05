@@ -25,7 +25,7 @@ static error8 __str8_u64(const str8 str, u64* out) {
 
   errno = 0;
   char* end = NULL;
-  const unsigned long long value = strtoull(buf, &end, 10);
+  const u64 value = (u64)strtoull(buf, &end, 10);
   if (errno != 0 || end == buf || *end != '\0')
     return FW_ERR_RULE_SYNTAX;
 
@@ -121,7 +121,7 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
     return FW_ERR_RULE_OPEN;
   }
 
-  const long s_file = ftell(file);
+  const i64 s_file = (i64)ftell(file);
   if (s_file < 0) {
     fclose(file);
     return FW_ERR_RULE_OPEN;
@@ -147,7 +147,7 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
     return FW_ERR_NOMEM;
   }
 
-  const u64 s_read = (u64)fread(buf, 1, (size_t)s_file, file);
+  const u64 s_read = (u64)fread(buf, 1, (u64)s_file, file);
   fclose(file);
   buf[s_read] = '\0';
 
@@ -237,8 +237,8 @@ error8 __controller_parse_file(Controller* ctl, const u8* buf, const u64 s_read,
 
     const error8 err = __controller_parse_line(ctl, line, rule_id);
     if (err != FW_OK) {
-      error_emitf("fw: rules line %llu: %.*s: '%.*s'",
-                  (unsigned long long)lineno, STR8_FMT(error_str(err)), STR8_FMT(line));
+      error_emitf("fw: rules line %" PRIu64 ": %.*s: '%.*s'",
+                  lineno, STR8_FMT(error_str(err)), STR8_FMT(line));
       return err;
     }
 
@@ -266,10 +266,10 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
     if (counter.packets == 0)
       continue;
 
-    fprintf(file, "rule %u: %llu packets, %llu bytes\n",
+    fprintf(file, "rule %u: %" PRIu64 " packets, %" PRIu64 " bytes\n",
             rule_id,
-            (unsigned long long)counter.packets,
-            (unsigned long long)counter.bytes);
+            counter.packets,
+            counter.bytes);
   }
 
   FwCounter lost = {0};
@@ -277,8 +277,8 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
   if (err != FW_OK)
     return err;
 
-  fprintf(file, "drop log: %llu events lost (ring buffer full)\n",
-          (unsigned long long)lost.packets);
+  fprintf(file, "drop log: %" PRIu64 " events lost (ring buffer full)\n",
+          lost.packets);
   fflush(file);
   return FW_OK;
 }
@@ -289,7 +289,7 @@ error8 controller_poll(Controller* ctl, const i32 timeout_ms) {
   if (ctl->events == NULL)
     return FW_ERR_INVAL;
 
-  const int n = ring_buffer__poll(ctl->events, timeout_ms);
+  const i32 n = ring_buffer__poll(ctl->events, timeout_ms);
   if (n == -EINTR)
     return FW_ERR_AGAIN;
   if (n < 0)
@@ -594,10 +594,10 @@ i32 __controller_on_event(void* ctx, void* data, u64 s_data) {
     daddr[0] = '\0';
 
   if (event->cgroup_id != 0) /* layer 2: a socket call was denied, no packet exists */
-    info_emitf("deny rule=%u reason=%s cgroup=%llu -> %s:%u proto=%u",
+    info_emitf("deny rule=%u reason=%s cgroup=%" PRIu64 " -> %s:%u proto=%u",
                event->rule_id,
                __controller_reason(event->reason),
-               (unsigned long long)event->cgroup_id,
+               event->cgroup_id,
                event->daddr != 0 ? daddr : "*", event->dport,
                event->proto);
   else

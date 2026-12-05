@@ -3,7 +3,7 @@
 // ================# PRIVATE HELPERS #================
 
 /* Copy a str8 into a NUL-terminated path/ifname buffer. */
-static error8 __firewall_cstr(const str8 str, char* buf, const size_t s_buf) {
+static error8 __firewall_cstr(const str8 str, char* buf, const u64 s_buf) {
   if (str.str == NULL || buf == NULL || s_buf == 0)
     return FW_ERR_NULL;
   if (str.s_str == 0 || str.s_str >= s_buf)
@@ -14,12 +14,12 @@ static error8 __firewall_cstr(const str8 str, char* buf, const size_t s_buf) {
   return FW_OK;
 }
 
-static error8 __firewall_pin_path(const Firewall* fw, const char* name, char* path, const size_t s_path) {
-  const int n = snprintf(path, s_path, "%.*s/%s",
-                         (int)fw->opts.pin_dir.s_str,
+static error8 __firewall_pin_path(const Firewall* fw, const char* name, char* path, const u64 s_path) {
+  const i32 n = snprintf(path, s_path, "%.*s/%s",
+                         (i32)fw->opts.pin_dir.s_str,
                          (char*)fw->opts.pin_dir.str,
                          name);
-  if (n < 0 || (size_t)n >= s_path)
+  if (n < 0 || (u64)n >= s_path)
     return FW_ERR_PIN;
   return FW_OK;
 }
@@ -63,7 +63,7 @@ error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
   }
 
   /* The verifier runs here: every program in the linked object is checked. */
-  const int ret = fw_bpf__load(f->skel);
+  const i32 ret = fw_bpf__load(f->skel);
   if (ret != 0) {
     error_emitf("fw: load: %s (the verifier log, if any, is above)", strerror(-ret));
     firewall_close(f);
@@ -160,7 +160,7 @@ error8 firewall_pin(Firewall* fw) {
     if (err != FW_OK)
       return err;
 
-    const int ret = bpf_link__pin(links[i].link, path);
+    const i32 ret = bpf_link__pin(links[i].link, path);
     if (ret != 0) {
       __firewall_pin_error(path, ret);
       return __firewall_errno(ret, FW_ERR_PIN);
@@ -279,7 +279,7 @@ error8 __firewall_attach_xdp(Firewall* fw) {
   if (__firewall_cstr(fw->opts.ifname, ifname, sizeof(ifname)) != FW_OK)
     return FW_ERR_IFINDEX;
 
-  const unsigned int ifindex = if_nametoindex(ifname);
+  const u32 ifindex = if_nametoindex(ifname);
   if (ifindex == 0) {
     error_emitf("fw: interface %s: %s", ifname, strerror(errno));
     return FW_ERR_IFINDEX;
@@ -287,14 +287,14 @@ error8 __firewall_attach_xdp(Firewall* fw) {
 
   fw->ifindex = (i32)ifindex;
 
-  const int prog_fd = bpf_program__fd(fw->skel->progs.fw_xdp);
+  const i32 prog_fd = bpf_program__fd(fw->skel->progs.fw_xdp);
   if (prog_fd < 0)
     return FW_ERR_XDP_ATTACH;
 
   if (fw->opts.xdp_generic) {
     /* bpf_program__attach_xdp() has no mode flags, so generic mode needs the
      * low-level netlink API. It returns no bpf_link, hence xdp_direct. */
-    const int err = bpf_xdp_attach(fw->ifindex, prog_fd, XDP_FLAGS_SKB_MODE, NULL);
+    const i32 err = bpf_xdp_attach(fw->ifindex, prog_fd, XDP_FLAGS_SKB_MODE, NULL);
     if (err != 0) {
       error_emitf("fw: attach generic xdp to %s: %s", ifname, strerror(-err));
       return __firewall_errno(err, FW_ERR_XDP_ATTACH);
@@ -337,7 +337,7 @@ error8 __firewall_attach_cg(Firewall* fw) {
   if (__firewall_cstr(fw->opts.cgroup_path, path, sizeof(path)) != FW_OK)
     return FW_ERR_CGROUP_OPEN;
 
-  const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const i32 fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0) {
     error_emitf("fw: open cgroup %s: %s", path, strerror(errno));
     return __firewall_errno(-errno, FW_ERR_CGROUP_OPEN);
@@ -376,7 +376,7 @@ error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
   if (err != FW_OK)
     return err;
 
-  const int ret = bpf_map__pin(map, path);
+  const i32 ret = bpf_map__pin(map, path);
   if (ret != 0) {
     __firewall_pin_error(path, ret);
     return __firewall_errno(ret, FW_ERR_PIN);

@@ -12,8 +12,8 @@ _Static_assert((FW_LOG_SAMPLE & (FW_LOG_SAMPLE - 1)) == 0,
 
 static __always_inline XdpParseResult __xdp_parse(struct xdp_md* ctx, XdpPacket* pkt) {
   void
-    *data     = (void*)(long)ctx->data,
-    *data_end = (void*)(long)ctx->data_end;
+    *data     = (void*)(u64)ctx->data,
+    *data_end = (void*)(u64)ctx->data_end;
 
   struct ethhdr* eth = data;
   if ((void*)(eth + 1) > data_end)
