@@ -98,6 +98,20 @@ sudo dnf install clang llvm bpftool libbpf-devel elfutils-libelf-devel zlib-deve
 make            # → build/fw
 ```
 
+User code uses five small libraries of ours: `alloc` (arenas), `string8`
+(`str8` strings), `vector`, `pair` and the log library
+[OdenJournal](https://github.com/UShouldRun/OdenJournal). They are vendored in
+`lib/vendor` and compiled into `fw`, so nothing else needs installing. To use
+system-wide copies instead:
+
+```sh
+make install-libs   # clones each repo, sudo make install → /usr/local, deletes lib/vendor
+make                # now links -llogger -lstring8 -lalloc
+```
+
+`install-libs` installs what GitHub has (see `lib/vendor/README.md` for local
+patches not yet upstream). `git checkout lib/vendor` brings the vendored copies back.
+
 Build on the machine that runs it: `build/vmlinux.h` comes from the running
 kernel's BTF.
 
@@ -119,16 +133,17 @@ are actually called end up in the binary.
 |-------------------|--------|-----------------------------------------------------------|
 | `lib/maps`        | both   | shared map types, map definitions, error codes            |
 | `lib/xdp`         | kernel | layer 1: XDP ingress program                              |
-| `lib/cgroup`      | kernel | layer 2: `cgroup/connect4`, `cgroup/bind4`                |
+| `lib/cgroup`      | kernel | layer 2: `cgroup/connect4/6`, `cgroup/bind4/6`            |
 | `lib/firewall`    | user   | skeleton lifecycle: open, load, attach, pin               |
 | `lib/controller`  | user   | rule file → maps, counters, drop log                      |
+| `lib/journal`     | user   | process-wide OdenJournal logger; libbpf and verifier output routed into it |
 | `lib/vendor`      | user   | `string8`, `alloc`, `vector`, `pair` ([UShouldRun](https://github.com/UShouldRun)) |
 | `src/main.c`      | user   | CLI entry point                                           |
 
 ### Run
 
 ```sh
-sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>]
+sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>] [-v]
 ```
 
 Without `-g` the XDP program attaches in native (driver) mode or fails;
@@ -138,6 +153,12 @@ removed rules apply without reloading programs; a bad file keeps the old
 policy), `kill -USR1` prints the counters and the number of drop-log
 events lost to a full ring buffer. Rule file syntax is documented in
 `lib/controller/include/controller.h`.
+
+Messages (start-up, reloads, rule-file errors with their line number, the
+drop log) go to stderr through the journal. `-v` adds debug messages,
+libbpf's own output and each message's source location. libbpf warnings,
+including the verifier log of a failed load, are always shown; a log over
+32 KB keeps only its tail, where the verifier states the reason.
 
 ### Test (M3)
 

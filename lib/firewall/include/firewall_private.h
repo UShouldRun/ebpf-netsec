@@ -2,6 +2,7 @@
 #define __FIREWALL_PRIVATE_H__
 
 #include "firewall.h"
+#include "journal.h"
 
 #include <errno.h>
 #include <fcntl.h>

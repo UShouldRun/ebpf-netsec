@@ -2,6 +2,7 @@
 #define __CONTROLLER_PRIVATE_H__
 
 #include "controller.h"
+#include "journal.h"
 
 #include <string.h>
 #include <sys/stat.h>

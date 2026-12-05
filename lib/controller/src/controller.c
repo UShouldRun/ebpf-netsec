@@ -198,9 +198,12 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
 
 error8 __controller_parse_file(Controller* ctl, const u8* buf, const u64 s_read, u32* s_rules) {
   u32 rule_id = 0;
-  u64 pos = 0;
+  u64
+    pos    = 0,
+    lineno = 0;
 
   while (pos < s_read) {
+    lineno++;
     const u64 start_raw = pos;
     while (pos < s_read && buf[pos] != '\n')
       pos++;
@@ -233,8 +236,11 @@ error8 __controller_parse_file(Controller* ctl, const u8* buf, const u64 s_read,
       return FW_ERR_RULE_TOO_MANY;
 
     const error8 err = __controller_parse_line(ctl, line, rule_id);
-    if (err != FW_OK)
+    if (err != FW_OK) {
+      error_emitf("fw: rules line %llu: %.*s: '%.*s'",
+                  (unsigned long long)lineno, STR8_FMT(error_str(err)), STR8_FMT(line));
       return err;
+    }
 
     rule_id++;
   }
@@ -588,20 +594,22 @@ i32 __controller_on_event(void* ctx, void* data, u64 s_data) {
     daddr[0] = '\0';
 
   if (event->cgroup_id != 0) /* layer 2: a socket call was denied, no packet exists */
-    fprintf(stderr, "deny rule=%u reason=%s cgroup=%llu -> %s:%u proto=%u\n",
-            event->rule_id,
-            __controller_reason(event->reason),
-            (unsigned long long)event->cgroup_id,
-            event->daddr != 0 ? daddr : "*", event->dport,
-            event->proto);
+    info_emitf("deny rule=%u reason=%s cgroup=%llu -> %s:%u proto=%u",
+               event->rule_id,
+               __controller_reason(event->reason),
+               (unsigned long long)event->cgroup_id,
+               event->daddr != 0 ? daddr : "*", event->dport,
+               event->proto);
   else
-    fprintf(stderr, "drop rule=%u reason=%s %s:%u -> %s:%u proto=%u\n",
-            event->rule_id,
-            __controller_reason(event->reason),
-            saddr, event->sport,
-            daddr, event->dport,
-            event->proto);
-  fflush(stderr);
+    info_emitf("drop rule=%u reason=%s %s:%u -> %s:%u proto=%u",
+               event->rule_id,
+               __controller_reason(event->reason),
+               saddr, event->sport,
+               daddr, event->dport,
+               event->proto);
+
+  /* One frame per event: a flood never builds a frame bigger than the journal's arena node. */
+  journal_flush();
 
   return 0;
 }

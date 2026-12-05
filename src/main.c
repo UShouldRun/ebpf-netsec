@@ -7,12 +7,15 @@
 
 #include "firewall.h"
 #include "controller.h"
+#include "journal.h"
 
 /**
  * @file main.c
  * @brief fw: two-layer eBPF firewall controller
  *
- * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>]
+ * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-v]
+ *
+ * Messages go through the journal (OdenJournal): flushed to stderr after each step.
  *
  * Signals: SIGINT/SIGTERM stop, SIGHUP reloads the rule file, SIGUSR1 prints the counters.
  */
@@ -36,10 +39,11 @@ static str8 arg_str8(char* arg) {
 
 static void usage(const str8 name) {
   fprintf(stderr,
-    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>]\n"
+    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-v]\n"
     "  -c  cgroup v2 directory for layer 2 (omit to run layer 1 only)\n"
     "  -g  generic (SKB) XDP mode; without it, native mode or fail\n"
     "  -n  CIDR map size (benchmarks: 1000, 10000, 100000)\n"
+    "  -v  verbose: debug messages, libbpf output and call sites\n"
     "signals: HUP reloads the rules, USR1 prints the counters\n",
     STR8_FMT(name)
   );
@@ -48,9 +52,10 @@ static void usage(const str8 name) {
 i32 main(i32 argc, char** argv) {
   FirewallOpts opts = {0};
   str8 rules = STR8_NULL;
+  bool verbose = false;
 
   i32 opt;
-  while ((opt = getopt(argc, argv, "i:c:r:p:gn:h")) != -1) {
+  while ((opt = getopt(argc, argv, "i:c:r:p:gn:vh")) != -1) {
     switch (opt) {
       case 'i': {
         opts.ifname = arg_str8(optarg);
@@ -72,12 +77,16 @@ i32 main(i32 argc, char** argv) {
         opts.xdp_generic = true;
         break;
       }
+      case 'v': {
+        verbose = true;
+        break;
+      }
       case 'n': {
         char* end = NULL;
         errno = 0;
         const unsigned long n = strtoul(optarg, &end, 10);
         if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-' || n == 0 || n > UINT32_MAX) {
-          fprintf(stderr, "fw: -n needs a positive integer, got '%s'\n", optarg);
+          fprintf(stderr, "fw: -n needs a positive integer, got '%s'\n", optarg); /* before the journal */
           return EXIT_FAILURE;
         }
         opts.s_cidr = (u32)n;
@@ -95,6 +104,11 @@ i32 main(i32 argc, char** argv) {
     return EXIT_FAILURE;
   }
 
+  if (!journal_init(verbose)) {
+    fprintf(stderr, "fw: %.*s\n", STR8_FMT(error_str(FW_ERR_NOMEM)));
+    return EXIT_FAILURE;
+  }
+
   Firewall* fw = NULL;
   error8 err = FW_OK;
 
@@ -106,10 +120,11 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
-  fprintf(stderr, "fw: xdp on %.*s (%s mode), layer 2 %s\n",
-          STR8_FMT(opts.ifname),
-          opts.xdp_generic ? "generic" : "native",
-          opts.cgroup_path.str != NULL ? "on" : "off");
+  info_emitf("fw: xdp on %.*s (%s mode), layer 2 %s",
+             STR8_FMT(opts.ifname),
+             opts.xdp_generic ? "generic" : "native",
+             opts.cgroup_path.str != NULL ? "on" : "off");
+  journal_flush();
 
   err = firewall_pin(fw);
   if (err != FW_OK)
@@ -122,7 +137,8 @@ i32 main(i32 argc, char** argv) {
   err = controller_load_rules(&ctl, rules);
   if (err != FW_OK)
     goto fail;
-  fprintf(stderr, "fw: %u rules loaded\n", ctl.s_rules);
+  info_emitf("fw: %u rules loaded", ctl.s_rules);
+  journal_flush();
 
   signal(SIGINT,  on_signal);
   signal(SIGTERM, on_signal);
@@ -139,7 +155,11 @@ i32 main(i32 argc, char** argv) {
       want_reload = 0;
       /* A bad file keeps the running policy: report it, don't exit. */
       const error8 rerr = controller_load_rules(&ctl, rules);
-      fprintf(stderr, "fw: reload: %.*s (%u rules)\n", STR8_FMT(error_str(rerr)), ctl.s_rules);
+      if (rerr == FW_OK)
+        info_emitf("fw: reload: %.*s (%u rules)", STR8_FMT(error_str(rerr)), ctl.s_rules);
+      else
+        error_emitf("fw: reload: %.*s (%u rules)", STR8_FMT(error_str(rerr)), ctl.s_rules);
+      journal_flush();
     }
 
     if (want_dump) {
@@ -152,9 +172,11 @@ i32 main(i32 argc, char** argv) {
 
 fail:
   if (err != FW_OK)
-    fprintf(stderr, "fw: %.*s\n", STR8_FMT(error_str(err)));
+    error_emitf("fw: %.*s", STR8_FMT(error_str(err)));
 
   controller_free(&ctl);
   firewall_close(fw);
+  journal_free();
+
   return err == FW_OK ? EXIT_SUCCESS : EXIT_FAILURE;
 }

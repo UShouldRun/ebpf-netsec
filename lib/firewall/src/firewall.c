@@ -38,6 +38,7 @@ error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
 
   f->skel = fw_bpf__open();
   if (f->skel == NULL) {
+    error_emitf("fw: open bpf object: %s", strerror(errno));
     free(f);
     return FW_ERR_BPF_OPEN;
   }
@@ -55,10 +56,17 @@ error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
   /* The verifier runs here: every program in the linked object is checked. */
   const int ret = fw_bpf__load(f->skel);
   if (ret != 0) {
+    error_emitf("fw: load: %s (the verifier log, if any, is above)", strerror(-ret));
     firewall_close(f);
     /* -EPERM means the process lacks CAP_BPF; anything else is a load error. */
     return ret == -EPERM ? FW_ERR_PERM : FW_ERR_BPF_LOAD;
   }
+
+  debug_info_emitf("fw: loaded, map sizes cidr=%u ports=%u cgroup=%u counters=%u",
+                   bpf_map__max_entries(f->skel->maps.fw_cidr),
+                   bpf_map__max_entries(f->skel->maps.fw_ports),
+                   bpf_map__max_entries(f->skel->maps.fw_cg_connect),
+                   bpf_map__max_entries(f->skel->maps.fw_counters));
 
   *fw = f;
   return FW_OK;
@@ -144,8 +152,12 @@ error8 firewall_pin(Firewall* fw) {
       return err;
 
     const int ret = bpf_link__pin(links[i].link, path);
-    if (ret != 0 && ret != -EEXIST)
+    if (ret != 0 && ret != -EEXIST) {
+      error_emitf("fw: pin %s: %s", path, strerror(-ret));
       return __firewall_errno(ret, FW_ERR_PIN);
+    }
+
+    debug_info_emitf("fw: pinned %s", path);
   }
 
   return FW_OK;
@@ -259,8 +271,10 @@ error8 __firewall_attach_xdp(Firewall* fw) {
     return FW_ERR_IFINDEX;
 
   const unsigned int ifindex = if_nametoindex(ifname);
-  if (ifindex == 0)
+  if (ifindex == 0) {
+    error_emitf("fw: interface %s: %s", ifname, strerror(errno));
     return FW_ERR_IFINDEX;
+  }
 
   fw->ifindex = (i32)ifindex;
 
@@ -272,15 +286,19 @@ error8 __firewall_attach_xdp(Firewall* fw) {
     /* bpf_program__attach_xdp() has no mode flags, so generic mode needs the
      * low-level netlink API. It returns no bpf_link, hence xdp_direct. */
     const int err = bpf_xdp_attach(fw->ifindex, prog_fd, XDP_FLAGS_SKB_MODE, NULL);
-    if (err != 0)
+    if (err != 0) {
+      error_emitf("fw: attach generic xdp to %s: %s", ifname, strerror(-err));
       return __firewall_errno(err, FW_ERR_XDP_ATTACH);
+    }
 
     fw->xdp_direct = true;
     return FW_OK;
   }
 
   fw->xdp = bpf_program__attach_xdp(fw->skel->progs.fw_xdp, fw->ifindex);
-  if (libbpf_get_error(fw->xdp) != 0) {
+  const i64 err = libbpf_get_error(fw->xdp);
+  if (err != 0) {
+    error_emitf("fw: attach xdp to %s: %s", ifname, strerror((i32)-err));
     fw->xdp = NULL;
     return FW_ERR_XDP_ATTACH;
   }
@@ -289,6 +307,7 @@ error8 __firewall_attach_xdp(Firewall* fw) {
    * the driver has no native XDP; benchmarks must know, so refuse it. */
   LIBBPF_OPTS(bpf_xdp_query_opts, query);
   if (bpf_xdp_query(fw->ifindex, 0, &query) != 0 || query.attach_mode != XDP_ATTACHED_DRV) {
+    warn_emitf("fw: %s attached xdp in mode %u, not native (%u)", ifname, query.attach_mode, XDP_ATTACHED_DRV);
     bpf_link__destroy(fw->xdp);
     fw->xdp = NULL;
     return FW_ERR_XDP_MODE;
@@ -310,8 +329,10 @@ error8 __firewall_attach_cg(Firewall* fw) {
     return FW_ERR_CGROUP_OPEN;
 
   const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0)
+  if (fd < 0) {
+    error_emitf("fw: open cgroup %s: %s", path, strerror(errno));
     return __firewall_errno(-errno, FW_ERR_CGROUP_OPEN);
+  }
 
   fw->cgroup_fd = fd;
 
@@ -325,8 +346,12 @@ error8 __firewall_attach_cg(Firewall* fw) {
 
   for (u64 i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
     struct bpf_link* link = bpf_program__attach_cgroup(hooks[i].prog, fd);
-    if (libbpf_get_error(link) != 0)
+    const i64 err = libbpf_get_error(link);
+    if (err != 0) {
+      error_emitf("fw: attach %s to %s: %s", bpf_program__name(hooks[i].prog), path, strerror((i32)-err));
       return FW_ERR_CGROUP_ATTACH;
+    }
+
     *hooks[i].link = link;
   }
 
@@ -343,8 +368,12 @@ error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
     return err;
 
   const int ret = bpf_map__pin(map, path);
-  if (ret != 0 && ret != -EEXIST)
+  if (ret != 0 && ret != -EEXIST) {
+    error_emitf("fw: pin %s: %s", path, strerror(-ret));
     return __firewall_errno(ret, FW_ERR_PIN);
+  }
+
+  debug_info_emitf("fw: pinned %s", path);
 
   return FW_OK;
 }

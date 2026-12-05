@@ -9,9 +9,27 @@ SRCDIR      = ./src
 TARGET_NAME = fw
 TARGET      = $(BUILDDIR)/$(TARGET_NAME)
 
-MODULES     = maps xdp cgroup firewall controller
+MODULES     = maps xdp cgroup firewall controller journal
+
+# User libs (github.com/UShouldRun): alloc, string8, logger (OdenJournal), vector and pair (header-only).
+# Built from lib/vendor while it exists; after `make install-libs` deletes it, linked from the system.
 VENDORDIR   = $(LIBDIR)/vendor
-INCLUDES    = -I$(BUILDDIR) $(foreach m,$(MODULES),-I$(LIBDIR)/$(m)/include) -I$(VENDORDIR)/include
+LIBS_GIT    = https://github.com/UShouldRun
+LIBS_REPOS  = Arena-Allocator CVector CPair CString8 OdenJournal # dependency order
+SUDO       ?= sudo
+
+ifneq ($(wildcard $(VENDORDIR)/include),)
+VENDOR_INC  = -I$(VENDORDIR)/include
+VENDOR_SRCS = $(wildcard $(VENDORDIR)/src/*/*.c)
+LIBS_SYS    =
+else
+VENDOR_INC  =
+VENDOR_SRCS =
+LIBS_SYS    = -llogger -lstring8 -lalloc
+endif
+VENDOR_OBJS = $(patsubst %.c,$(BUILDDIR)/%.o,$(notdir $(VENDOR_SRCS)))
+
+INCLUDES    = -I$(BUILDDIR) $(foreach m,$(MODULES),-I$(LIBDIR)/$(m)/include) $(VENDOR_INC)
 
 # Dead-code elimination: one section per function/object, the linker drops the unreferenced ones
 # (string8 is one translation unit; without this every string8_* would end up in the binary)
@@ -25,7 +43,7 @@ DEPFLAGS    = -MMD -MP
 CFLAGS      = -Wall -Werror -Wpedantic -Wno-overlength-strings -O2 -g $(GCFLAGS) $(DEPFLAGS) $(INCLUDES)
 BPF_CFLAGS  = -Wall -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(DEPFLAGS) $(INCLUDES)
 LDFLAGS     = $(GCLDFLAGS)
-LDLIBS      = -lbpf -lelf -lz
+LDLIBS      = $(LIBS_SYS) -lbpf -lelf -lz
 
 # Kernel side (*.bpf.c) and user side (*.c) from every module, plus src/
 BPF_SRCS    = $(wildcard $(LIBDIR)/*/src/*.bpf.c)
@@ -33,10 +51,6 @@ BPF_OBJS    = $(patsubst %.bpf.c,$(BUILDDIR)/%.bpf.o,$(notdir $(BPF_SRCS)))
 BPF_HDRS    = $(wildcard $(LIBDIR)/*/include/*.h)
 SRCS        = $(filter-out %.bpf.c,$(wildcard $(LIBDIR)/*/src/*.c)) $(wildcard $(SRCDIR)/*.c)
 OBJS        = $(patsubst %.c,$(BUILDDIR)/%.o,$(notdir $(SRCS)))
-
-# Vendored libs (github.com/UShouldRun): string8 + alloc, vector and pair are header-only
-VENDOR_SRCS = $(wildcard $(VENDORDIR)/src/*/*.c)
-VENDOR_OBJS = $(patsubst %.c,$(BUILDDIR)/%.o,$(notdir $(VENDOR_SRCS)))
 
 VPATH       = $(sort $(dir $(SRCS) $(BPF_SRCS) $(VENDOR_SRCS)))
 
@@ -46,7 +60,7 @@ SKEL        = $(BUILDDIR)/$(TARGET_NAME).skel.h
 
 report     ?= 2
 
-.PHONY: all bpf clean zip
+.PHONY: all bpf clean zip install-libs
 
 all: $(TARGET)
 
@@ -74,6 +88,7 @@ $(BUILDDIR)/firewall.o: $(SKEL)
 # each vendored .c includes its private header and "<lib>.h" from its own include dir
 $(BUILDDIR)/alloc.o:   CFLAGS += -I$(VENDORDIR)/include/alloc
 $(BUILDDIR)/string8.o: CFLAGS += -I$(VENDORDIR)/include/string8
+$(BUILDDIR)/logger.o:  CFLAGS += -I$(VENDORDIR)/include/logger
 
 $(BUILDDIR)/%.o: %.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -86,6 +101,17 @@ $(BUILDDIR):
 
 clean:
 	rm -rf $(BUILDDIR)
+
+# Clone each lib, `make install` it into /usr/local (as $(SUDO)), then drop the vendored
+# copies and the objects built from them. It installs what GitHub has, not lib/vendor.
+install-libs:
+	@set -e; tmp=$$(mktemp -d); trap '$(SUDO) rm -rf "$$tmp"' EXIT; \
+	for repo in $(LIBS_REPOS); do \
+	  echo "== $$repo"; \
+	  git clone -q --depth 1 $(LIBS_GIT)/$$repo.git "$$tmp/$$repo"; \
+	  $(SUDO) $(MAKE) -C "$$tmp/$$repo" install; \
+	done
+	rm -rf $(VENDORDIR) $(BUILDDIR)
 
 -include $(wildcard $(BUILDDIR)/*.d)
 
