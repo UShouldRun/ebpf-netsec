@@ -31,7 +31,9 @@ struct firewall {
   struct bpf_link
     *xdp,              /* layer 1 attachment (native mode) */
     *connect4,         /* layer 2 attachments */
-    *bind4;
+    *connect6,
+    *bind4,
+    *bind6;
   i32
     ifindex,           /* interface XDP is attached to */
     cgroup_fd;         /* cgroup the hooks are attached to */

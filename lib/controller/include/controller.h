@@ -22,7 +22,10 @@
  * - cidr    <a.b.c.d/len>                     layer 1, drop source prefix
  * - port    <tcp|udp> <port>                  layer 1, drop destination port
  * - rate    <pps> <burst>                     layer 1, per-source token bucket
- * - connect <cgroup-path> <tcp|udp> <port>    layer 2, allow-list connect(2)
+ * - connect <cgroup-path> <a.b.c.d/len> [<tcp|udp> <port>]
+ *                                             layer 2, allow-list connect(2): the network
+ *                                             (or that port on it) becomes guarded, and
+ *                                             only allow-listed cgroups may reach it
  * - bind    <tcp|udp> <port>                  layer 2, deny bind(2) on host service ports
  *
  * * Each rule gets a rule id (its index among the rules) that keys fw_counters;

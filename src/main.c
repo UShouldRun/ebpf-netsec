@@ -122,6 +122,7 @@ i32 main(i32 argc, char** argv) {
   err = controller_load_rules(&ctl, rules);
   if (err != FW_OK)
     goto fail;
+  fprintf(stderr, "fw: %u rules loaded\n", ctl.s_rules);
 
   signal(SIGINT,  on_signal);
   signal(SIGTERM, on_signal);
@@ -138,7 +139,7 @@ i32 main(i32 argc, char** argv) {
       want_reload = 0;
       /* A bad file keeps the running policy: report it, don't exit. */
       const error8 rerr = controller_load_rules(&ctl, rules);
-      fprintf(stderr, "fw: reload: %.*s\n", STR8_FMT(error_str(rerr)));
+      fprintf(stderr, "fw: reload: %.*s (%u rules)\n", STR8_FMT(error_str(rerr)), ctl.s_rules);
     }
 
     if (want_dump) {

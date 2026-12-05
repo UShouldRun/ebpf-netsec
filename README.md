@@ -52,6 +52,15 @@ workload's identity attached — no packet is ever parsed. Only allow-listed
 containers may connect to a given network or port; no container may bind
 the host's service ports.
 
+| Rule                                          | Map                            | Notes |
+|-----------------------------------------------|--------------------------------|-------|
+| `connect <cgroup> <a.b.c.d/len> [<proto> <port>]` | LPM trie (guard) + hash (allow) | the network, or one port on it, becomes guarded; only allow-listed cgroups reach it, everything unguarded stays open |
+| `bind <proto> <port>`                         | hash                           | no workload under the attach point may bind it |
+
+`connect4`/`connect6`/`bind4`/`bind6` are all hooked, so an IPv6 socket
+(including a `::ffff:a.b.c.d` address) cannot walk around an IPv4 rule.
+Native IPv6 destinations are not guarded yet.
+
 ### Controller (user space, libbpf/CO-RE)
 
 Reads a declarative rule file, populates and updates the maps without
@@ -84,9 +93,13 @@ Requires Linux ≥ 5.9 with BTF (`/sys/kernel/btf/vmlinux`) and cgroup v2;
 developed on 6.8 (Ubuntu 24.04).
 
 ```sh
-sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev
+sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev                 # Ubuntu
+sudo dnf install clang llvm bpftool libbpf-devel elfutils-libelf-devel zlib-devel make gcc  # Fedora
 make            # → build/fw
 ```
+
+Build on the machine that runs it: `build/vmlinux.h` comes from the running
+kernel's BTF.
 
 The makefile runs the eBPF pipeline:
 
@@ -125,6 +138,20 @@ removed rules apply without reloading programs; a bad file keeps the old
 policy), `kill -USR1` prints the counters and the number of drop-log
 events lost to a full ring buffer. Rule file syntax is documented in
 `lib/controller/include/controller.h`.
+
+### Test (M3)
+
+```sh
+sudo tests/run.sh        # add -g if native XDP fails on veth
+```
+
+One machine, root, no extra packages beyond `python3`, `iproute` and
+`iputils`. It builds a network namespace and veth pair as the attacker
+(layer 1) and two cgroups as an allowed and a denied container
+(layer 2), runs every positive and negative case of the metrics table,
+then reloads the rules and checks removals, the rate limit and a bad
+rule file. It exits with the number of failed checks and cleans up
+after itself (logs stay in the printed temp directory).
 
 ## More on eBPF
 

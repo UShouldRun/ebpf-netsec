@@ -62,21 +62,32 @@ struct {
 
 // ================# LAYER 2 #================
 
-/* fw_cg_connect: connect allow-list (layer 2)
- * Suggestion:
- *   type         BPF_MAP_TYPE_HASH
- *   max_entries  FW_MAX_CGROUP
- *   key          FwCgroupKey        // workload + destination
- *   value        FwRule
- */
+/* fw_cg_connect: connect allow-list (layer 2), workload + guarded destination. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, FW_MAX_CGROUP);
+  __type(key, FwCgroupKey);
+  __type(value, FwRule);
+} fw_cg_connect SEC(".maps") __weak;
 
-/* fw_cg_bind: host service ports no workload may bind (layer 2)
- * Suggestion:
- *   type         BPF_MAP_TYPE_HASH
- *   max_entries  FW_MAX_PORTS
- *   key          FwPortKey
- *   value        FwRule
- */
+/* fw_cg_guard: destinations that have an allow-list (layer 2).
+ * A network (and port) named by any connect rule is guarded: only the
+ * allow-listed workloads may connect to it. Longest-prefix match. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __uint(max_entries, FW_MAX_CGROUP);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, FwDstKey);
+  __type(value, FwGuard);
+} fw_cg_guard SEC(".maps") __weak;
+
+/* fw_cg_bind: host service ports no workload may bind (layer 2). */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, FW_MAX_PORTS);
+  __type(key, FwPortKey);
+  __type(value, FwRule);
+} fw_cg_bind SEC(".maps") __weak;
 
 // ================# SHARED #================
 

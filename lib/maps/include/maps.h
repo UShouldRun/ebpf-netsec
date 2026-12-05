@@ -41,6 +41,8 @@ enum fw_stat {
 typedef enum   fw_reason     FwReason;
 typedef struct fw_cidr_key   FwCidrKey;
 typedef struct fw_port_key   FwPortKey;
+typedef struct fw_dst_key    FwDstKey;
+typedef struct fw_guard      FwGuard;
 typedef struct fw_cgroup_key FwCgroupKey;
 typedef struct fw_rule       FwRule;
 typedef struct fw_rate_cfg   FwRateCfg;
@@ -59,16 +61,35 @@ struct fw_port_key {
   u8  pad;   /* explicit padding, zeroed: hash keys compare byte-for-byte */
 };
 
-struct fw_cgroup_key {
-  u64 cgroup_id; /* workload identity: inode of its cgroup v2 directory */
-  u16 port;      /* destination port, host order */
-  u8  proto;     /* IPPROTO_TCP / IPPROTO_UDP */
-  u8  pad[5];    /* explicit padding to 16 bytes, zeroed */
-};
-
 struct fw_rule {
   u32 id;  /* rule index: which counter slot a match increments */
   u32 gen; /* controller load generation: entries of an older load are swept on reload */
+};
+
+/* A guarded destination (layer 2): network, optionally narrowed to one port.
+ * LPM trie key: port and proto come first and are always matched in full,
+ * so prefixlen = FW_DST_FIXED_BITS + the CIDR length. port = proto = 0 means any port. */
+#define FW_DST_FIXED_BITS 32
+struct fw_dst_key {
+  u32 prefixlen; /* FW_DST_FIXED_BITS + CIDR prefix length */
+  u16 port;      /* destination port, host order; 0 = any */
+  u8  proto;     /* IPPROTO_TCP / IPPROTO_UDP; 0 = any */
+  u8  pad;       /* zeroed: part of the matched bits */
+  u32 addr;      /* network, network order, host bits zeroed */
+};
+
+/* fw_cg_guard value: the rule whose counter takes the denies, and the exact
+ * destination that matched (an LPM lookup returns the value, not the key). */
+struct fw_guard {
+  struct fw_rule  rule; /* first: the sweep reads the generation from it */
+  struct fw_dst_key dst;
+};
+
+/* fw_cg_connect key: this workload may connect to this guarded destination. */
+struct fw_cgroup_key {
+  u64 cgroup_id;          /* workload identity: inode of its cgroup v2 directory */
+  struct fw_dst_key dst;  /* the guard's destination, byte-for-byte */
+  u32 pad;                /* explicit padding to 24 bytes, zeroed */
 };
 
 struct fw_rate_cfg {
@@ -106,6 +127,9 @@ struct fw_event {
 _Static_assert(sizeof(struct fw_cidr_key) == 8,   "FwCidrKey ABI changed");
 _Static_assert(sizeof(struct fw_port_key) == 4,   "FwPortKey ABI changed");
 _Static_assert(sizeof(struct fw_rule) == 8,       "FwRule ABI changed");
+_Static_assert(sizeof(struct fw_dst_key) == 12,    "FwDstKey ABI changed");
+_Static_assert(sizeof(struct fw_guard) == 20,      "FwGuard ABI changed");
+_Static_assert(sizeof(struct fw_cgroup_key) == 24, "FwCgroupKey ABI changed");
 _Static_assert(sizeof(struct fw_rate_cfg) == 24,  "FwRateCfg ABI changed");
 _Static_assert(sizeof(struct fw_rate_state) == 16, "FwRateState ABI changed");
 _Static_assert(sizeof(struct fw_counter) == 16,   "FwCounter ABI changed");

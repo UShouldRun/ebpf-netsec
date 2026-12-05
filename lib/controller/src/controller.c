@@ -33,6 +33,36 @@ static error8 __str8_u64(const str8 str, u64* out) {
   return FW_OK;
 }
 
+/* "<tcp|udp> <port>" at args[i], args[i+1]. */
+static error8 __controller_port_key(const vector(str8)* args, const u64 i, FwPortKey* key) {
+  u8 proto = 0;
+  error8 err = maps_proto_parse(vector_get(str8, args, i), &proto);
+  if (err != FW_OK)
+    return err;
+
+  u64 port = 0;
+  err = __str8_u64(vector_get(str8, args, i + 1), &port);
+  if (err != FW_OK)
+    return FW_ERR_RULE_BAD_PORT;
+  if (port > 65535)
+    return FW_ERR_RULE_BAD_PORT;
+
+  *key = (FwPortKey){ .port = (u16)port, .proto = proto, .pad = 0 };
+  return FW_OK;
+}
+
+static error8 __controller_put(Controller* ctl, const FwMap map, const void* key, const u32 rule_id) {
+  const i32 fd = firewall_map_fd(ctl->fw, map);
+  if (fd < 0)
+    return FW_ERR_INVAL;
+
+  const FwRule rule = { .id = rule_id, .gen = ctl->gen };
+  if (bpf_map_update_elem(fd, key, &rule, BPF_ANY) != 0)
+    return errno == E2BIG ? FW_ERR_MAP_FULL : FW_ERR_MAP_UPDATE;
+
+  return FW_OK;
+}
+
 static const char* __controller_reason(const u8 reason) {
   switch (reason) {
     case FW_REASON_CIDR: return "cidr";
@@ -144,7 +174,7 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
     return err;
   ctl->s_rules = s_rules;
 
-  const FwMap swept[] = { FW_MAP_CIDR, FW_MAP_PORTS };
+  const FwMap swept[] = { FW_MAP_CIDR, FW_MAP_PORTS, FW_MAP_CG_CONNECT, FW_MAP_CG_GUARD, FW_MAP_CG_BIND };
   for (u64 i = 0; i < sizeof(swept) / sizeof(swept[0]); i++) {
     err = __controller_sweep(ctl, swept[i]);
     if (err != FW_OK)
@@ -341,47 +371,19 @@ error8 __controller_rule_cidr(Controller* ctl, const vector(str8)* args, const u
   if (ctl->dry_run)
     return FW_OK;
 
-  const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_CIDR);
-  if (fd < 0)
-    return FW_ERR_INVAL;
-
-  const FwRule rule = { .id = rule_id, .gen = ctl->gen };
-  if (bpf_map_update_elem(fd, &key, &rule, BPF_ANY) != 0)
-    return FW_ERR_MAP_UPDATE;
-
-  return FW_OK;
+  return __controller_put(ctl, FW_MAP_CIDR, &key, rule_id);
 }
 
 error8 __controller_rule_port(Controller* ctl, const vector(str8)* args, const u32 rule_id) {
   if (args->s_vector != 3)
     return FW_ERR_RULE_SYNTAX;
 
-  u8 proto = 0;
-  error8 err = maps_proto_parse(vector_get(str8, args, 1), &proto);
-  if (err != FW_OK)
+  FwPortKey key = {0};
+  const error8 err = __controller_port_key(args, 1, &key);
+  if (err != FW_OK || ctl->dry_run)
     return err;
 
-  u64 port = 0;
-  err = __str8_u64(vector_get(str8, args, 2), &port);
-  if (err != FW_OK)
-    return err;
-  if (port > 65535)
-    return FW_ERR_RULE_BAD_PORT;
-
-  if (ctl->dry_run)
-    return FW_OK;
-
-  const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_PORTS);
-  if (fd < 0)
-    return FW_ERR_INVAL;
-
-  const FwPortKey key  = { .port = (u16)port, .proto = proto, .pad = 0 };
-  const FwRule    rule = { .id = rule_id, .gen = ctl->gen };
-
-  if (bpf_map_update_elem(fd, &key, &rule, BPF_ANY) != 0)
-    return FW_ERR_MAP_UPDATE;
-
-  return FW_OK;
+  return __controller_put(ctl, FW_MAP_PORTS, &key, rule_id);
 }
 
 error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u32 rule_id) {
@@ -424,15 +426,75 @@ error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u
 }
 
 error8 __controller_rule_connect(Controller* ctl, const vector(str8)* args, const u32 rule_id) {
-  /* Layer 2 maps (fw_cg_connect) are not declared yet. */
-  (void)ctl; (void)args; (void)rule_id;
-  return FW_ERR_UNSUPPORTED;
+  /* connect <cgroup-path> <a.b.c.d/len> [<tcp|udp> <port>] */
+  if (args->s_vector != 3 && args->s_vector != 5)
+    return FW_ERR_RULE_SYNTAX;
+
+  /* A layer 2 rule without layer 2 attached would load but never apply. */
+  if (!firewall_layer2(ctl->fw))
+    return FW_ERR_UNSUPPORTED;
+
+  u64 cgroup_id = 0;
+  error8 err = __controller_cgroup_id(vector_get(str8, args, 1), &cgroup_id);
+  if (err != FW_OK)
+    return err;
+
+  FwCidrKey net = {0};
+  err = maps_cidr_parse(vector_get(str8, args, 2), &net);
+  if (err != FW_OK)
+    return err;
+
+  FwPortKey port = {0}; /* no port: proto = port = 0, the whole network */
+  if (args->s_vector == 5) {
+    err = __controller_port_key(args, 3, &port);
+    if (err != FW_OK)
+      return err;
+  }
+
+  if (ctl->dry_run)
+    return FW_OK;
+
+  const FwDstKey dst = {
+    .prefixlen = FW_DST_FIXED_BITS + net.prefixlen,
+    .port      = port.port,
+    .proto     = port.proto,
+    .pad       = 0,
+    .addr      = net.addr,
+  };
+
+  FwCgroupKey key = {0}; /* zeroes pad: hash keys compare byte-for-byte */
+  key.cgroup_id = cgroup_id;
+  key.dst       = dst;
+
+  err = __controller_put(ctl, FW_MAP_CG_CONNECT, &key, rule_id);
+  if (err != FW_OK)
+    return err;
+
+  /* Guard the destination; with several connect rules for it, the last one takes the denies. */
+  const i32 fd = firewall_map_fd(ctl->fw, FW_MAP_CG_GUARD);
+  if (fd < 0)
+    return FW_ERR_INVAL;
+
+  const FwGuard guard = { .rule = { .id = rule_id, .gen = ctl->gen }, .dst = dst };
+  if (bpf_map_update_elem(fd, &dst, &guard, BPF_ANY) != 0)
+    return errno == E2BIG ? FW_ERR_MAP_FULL : FW_ERR_MAP_UPDATE;
+
+  return FW_OK;
 }
 
 error8 __controller_rule_bind(Controller* ctl, const vector(str8)* args, const u32 rule_id) {
-  /* Layer 2 maps (fw_cg_bind) are not declared yet. */
-  (void)ctl; (void)args; (void)rule_id;
-  return FW_ERR_UNSUPPORTED;
+  if (args->s_vector != 3)
+    return FW_ERR_RULE_SYNTAX;
+
+  if (!firewall_layer2(ctl->fw))
+    return FW_ERR_UNSUPPORTED;
+
+  FwPortKey key = {0};
+  const error8 err = __controller_port_key(args, 1, &key);
+  if (err != FW_OK || ctl->dry_run)
+    return err;
+
+  return __controller_put(ctl, FW_MAP_CG_BIND, &key, rule_id);
 }
 
 error8 __controller_sweep(Controller* ctl, const FwMap map) {
@@ -440,9 +502,10 @@ error8 __controller_sweep(Controller* ctl, const FwMap map) {
   if (fd < 0)
     return FW_ERR_INVAL;
 
-  /* Big enough for any rule-map key (FwCidrKey 8 bytes, FwPortKey 4). */
-  u8 key[16] = {0};
-  u8 next[16] = {0};
+  /* Big enough for any rule-map key (FwCgroupKey, 24 bytes, is the largest). */
+  u8 key[32] = {0};
+  u8 next[32] = {0};
+  _Static_assert(sizeof(FwCgroupKey) <= sizeof(key), "sweep key buffer too small");
 
   /* Fetch the next key before deleting the current one: get_next_key on a
    * deleted key restarts from the first entry. */
@@ -450,8 +513,9 @@ error8 __controller_sweep(Controller* ctl, const FwMap map) {
   while (have) {
     have = bpf_map_get_next_key(fd, key, next) == 0;
 
-    FwRule rule = {0};
-    if (bpf_map_lookup_elem(fd, key, &rule) == 0 && rule.gen != ctl->gen)
+    /* Every rule-map value starts with an FwRule; FwGuard is the largest. */
+    union { FwRule rule; FwGuard guard; } value = {0};
+    if (bpf_map_lookup_elem(fd, key, &value) == 0 && value.rule.gen != ctl->gen)
       if (bpf_map_delete_elem(fd, key) != 0 && errno != ENOENT)
         return FW_ERR_MAP_UPDATE;
 
@@ -498,7 +562,7 @@ error8 __controller_cgroup_id(const str8 path, u64* cgroup_id) {
   buf[path.s_str] = '\0';
 
   struct stat st;
-  if (stat(buf, &st) != 0)
+  if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode))
     return FW_ERR_NOT_FOUND;
 
   *cgroup_id = (u64)st.st_ino;
@@ -523,12 +587,21 @@ i32 __controller_on_event(void* ctx, void* data, u64 s_data) {
   if (inet_ntop(AF_INET, &dst, daddr, sizeof(daddr)) == NULL)
     daddr[0] = '\0';
 
-  fprintf(stderr, "drop rule=%u reason=%s %s:%u -> %s:%u proto=%u\n",
-          event->rule_id,
-          __controller_reason(event->reason),
-          saddr, event->sport,
-          daddr, event->dport,
-          event->proto);
+  if (event->cgroup_id != 0) /* layer 2: a socket call was denied, no packet exists */
+    fprintf(stderr, "deny rule=%u reason=%s cgroup=%llu -> %s:%u proto=%u\n",
+            event->rule_id,
+            __controller_reason(event->reason),
+            (unsigned long long)event->cgroup_id,
+            event->daddr != 0 ? daddr : "*", event->dport,
+            event->proto);
+  else
+    fprintf(stderr, "drop rule=%u reason=%s %s:%u -> %s:%u proto=%u\n",
+            event->rule_id,
+            __controller_reason(event->reason),
+            saddr, event->sport,
+            daddr, event->dport,
+            event->proto);
+  fflush(stderr);
 
   return 0;
 }

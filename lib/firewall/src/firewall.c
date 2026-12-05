@@ -108,6 +108,9 @@ error8 firewall_pin(Firewall* fw) {
     fw->skel->maps.fw_ports,
     fw->skel->maps.fw_rate_cfg,
     fw->skel->maps.fw_rate,
+    fw->skel->maps.fw_cg_connect,
+    fw->skel->maps.fw_cg_guard,
+    fw->skel->maps.fw_cg_bind,
     fw->skel->maps.fw_counters,
     fw->skel->maps.fw_stats,
     fw->skel->maps.fw_events,
@@ -126,7 +129,9 @@ error8 firewall_pin(Firewall* fw) {
   struct { struct bpf_link* link; const char* name; } links[] = {
     { fw->xdp,      "link_xdp" },
     { fw->connect4, "link_connect4" },
+    { fw->connect6, "link_connect6" },
     { fw->bind4,    "link_bind4" },
+    { fw->bind6,    "link_bind6" },
   };
 
   for (u64 i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
@@ -155,10 +160,10 @@ void firewall_close(Firewall* fw) {
   else if (fw->xdp_direct)
     bpf_xdp_detach(fw->ifindex, XDP_FLAGS_SKB_MODE, NULL);
 
-  if (fw->connect4 != NULL)
-    bpf_link__destroy(fw->connect4);
-  if (fw->bind4 != NULL)
-    bpf_link__destroy(fw->bind4);
+  struct bpf_link* cg[] = { fw->connect4, fw->connect6, fw->bind4, fw->bind6 };
+  for (u64 i = 0; i < sizeof(cg) / sizeof(cg[0]); i++)
+    if (cg[i] != NULL)
+      bpf_link__destroy(cg[i]);
 
   if (fw->cgroup_fd >= 0)
     close(fw->cgroup_fd);
@@ -183,9 +188,10 @@ static struct bpf_map* __firewall_map(const Firewall* fw, const FwMap map) {
     case FW_MAP_COUNTERS: m = fw->skel->maps.fw_counters; break;
     case FW_MAP_EVENTS:   m = fw->skel->maps.fw_events;   break;
     case FW_MAP_STATS:    m = fw->skel->maps.fw_stats;    break;
-    case FW_MAP_CG_CONNECT:
-    case FW_MAP_CG_BIND:
-    default:              return NULL; /* layer 2 maps are not declared yet */
+    case FW_MAP_CG_CONNECT: m = fw->skel->maps.fw_cg_connect; break;
+    case FW_MAP_CG_GUARD:   m = fw->skel->maps.fw_cg_guard;   break;
+    case FW_MAP_CG_BIND:    m = fw->skel->maps.fw_cg_bind;    break;
+    default:                return NULL;
   }
 
   return m;
@@ -194,6 +200,10 @@ static struct bpf_map* __firewall_map(const Firewall* fw, const FwMap map) {
 i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
   struct bpf_map* m = __firewall_map(fw, map);
   return m == NULL ? -1 : bpf_map__fd(m);
+}
+
+bool firewall_layer2(const Firewall* fw) {
+  return fw != NULL && fw->connect4 != NULL;
 }
 
 u32 firewall_map_max(const Firewall* fw, const FwMap map) {
@@ -223,6 +233,9 @@ error8 __firewall_resize(Firewall* fw) {
     { fw->skel->maps.fw_cidr,     (u32)s_cidr  },
     { fw->skel->maps.fw_ports,    (u32)s_ports },
     { fw->skel->maps.fw_rate,     fw->opts.s_rate ? fw->opts.s_rate : FW_MAX_RATE },
+    { fw->skel->maps.fw_cg_connect, (u32)s_cgroup },
+    { fw->skel->maps.fw_cg_guard,   (u32)s_cgroup },
+    { fw->skel->maps.fw_cg_bind,    (u32)s_ports  },
     { fw->skel->maps.fw_counters, (u32)s_counters },
   };
 
@@ -288,7 +301,7 @@ error8 __firewall_attach_cg(Firewall* fw) {
   if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
 
-  /* Layer 2 is optional while only Layer 1 is implemented. */
+  /* Layer 2 is optional: without a cgroup only layer 1 runs. */
   if (fw->opts.cgroup_path.str == NULL || fw->opts.cgroup_path.s_str == 0)
     return FW_OK;
 
@@ -302,16 +315,19 @@ error8 __firewall_attach_cg(Firewall* fw) {
 
   fw->cgroup_fd = fd;
 
-  fw->connect4 = bpf_program__attach_cgroup(fw->skel->progs.fw_connect4, fd);
-  if (libbpf_get_error(fw->connect4) != 0) {
-    fw->connect4 = NULL;
-    return FW_ERR_CGROUP_ATTACH;
-  }
+  /* On failure the links attached so far stay in fw; firewall_close detaches them. */
+  struct { struct bpf_program* prog; struct bpf_link** link; } hooks[] = {
+    { fw->skel->progs.fw_connect4, &fw->connect4 },
+    { fw->skel->progs.fw_connect6, &fw->connect6 },
+    { fw->skel->progs.fw_bind4,    &fw->bind4    },
+    { fw->skel->progs.fw_bind6,    &fw->bind6    },
+  };
 
-  fw->bind4 = bpf_program__attach_cgroup(fw->skel->progs.fw_bind4, fd);
-  if (libbpf_get_error(fw->bind4) != 0) {
-    fw->bind4 = NULL;
-    return FW_ERR_CGROUP_ATTACH;
+  for (u64 i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+    struct bpf_link* link = bpf_program__attach_cgroup(hooks[i].prog, fd);
+    if (libbpf_get_error(link) != 0)
+      return FW_ERR_CGROUP_ATTACH;
+    *hooks[i].link = link;
   }
 
   return FW_OK;
