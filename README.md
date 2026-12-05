@@ -89,8 +89,9 @@ same rules, CPU overhead, latency, map sizes at 1k/10k/100k rules — and a
 
 ## Build
 
-Requires Linux ≥ 5.9 with BTF (`/sys/kernel/btf/vmlinux`) and cgroup v2;
-developed on 6.8 (Ubuntu 24.04).
+Requires Linux ≥ 5.18 with BTF (`/sys/kernel/btf/vmlinux`) and cgroup v2
+(5.18 for `bpf_xdp_load_bytes`, which keeps the XDP parser loadable without
+`CAP_PERFMON`); developed on 6.8 (Ubuntu 24.04).
 
 ```sh
 sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev                 # Ubuntu
@@ -146,7 +147,10 @@ are actually called end up in the binary.
 sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>] [-v]
 ```
 
-Without `-g` the XDP program attaches in native (driver) mode or fails;
+`-p` pins the maps and links under that bpffs directory; a pinned link keeps
+its program attached after `fw` exits, and the directory must not hold a
+previous run's pins (`fw` refuses rather than leave them pointing at old
+maps). Without `-g` the XDP program attaches in native (driver) mode or fails;
 `-g` selects generic (SKB) mode for drivers without native XDP. Without
 `-c` only layer 1 runs. `kill -HUP` reloads the rule file (added and
 removed rules apply without reloading programs; a bad file keeps the old
@@ -173,6 +177,32 @@ One machine, root, no extra packages beyond `python3`, `iproute` and
 then reloads the rules and checks removals, the rate limit and a bad
 rule file. It exits with the number of failed checks and cleans up
 after itself (logs stay in the printed temp directory).
+
+### Privilege audit and map tamper (M5)
+
+```sh
+sudo tests/privs.sh      # add -g if native XDP fails on veth
+```
+
+Needs `setpriv`, `capsh` and `bpftool` as well. It runs `fw` with one
+capability set per case and checks the effective set and live enforcement,
+then has a second process try to delete a rule from the pinned CIDR map:
+
+| `fw` runs as                               | result                         |
+|--------------------------------------------|--------------------------------|
+| root, or `CAP_SYS_ADMIN` alone             | enforces both layers           |
+| `CAP_BPF` + `CAP_NET_ADMIN` (root or nobody) | enforces both layers         |
+| `CAP_BPF` or `CAP_NET_ADMIN` alone, or none | refused at load               |
+
+| tampering process                          | result                         |
+|--------------------------------------------|--------------------------------|
+| nobody, with or without `CAP_BPF`          | blocked: `/sys/fs/bpf` is 1700 |
+| root uid + `CAP_BPF`, by map id            | blocked: needs `CAP_SYS_ADMIN` |
+| root uid + `CAP_BPF`, by pin path          | rule deleted; a reload restores it |
+
+The XDP parser reads the L4 ports with `bpf_xdp_load_bytes`: `ip + ihl`
+(a packet pointer plus a variable) is refused by the verifier without
+`CAP_PERFMON`.
 
 ## More on eBPF
 
