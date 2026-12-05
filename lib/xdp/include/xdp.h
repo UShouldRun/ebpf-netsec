@@ -11,8 +11,11 @@
  *
  * * Verifier rules that shape this code:
  * - Every read from ctx->data must be bounds-checked against ctx->data_end.
- * - IPv4 ihl is variable: check (ihl * 4) against data_end, not sizeof(struct iphdr).
  * - Map lookups may return NULL: check before every dereference.
+ * - Without CAP_PERFMON (the firewall needs only CAP_BPF + CAP_NET_ADMIN), the verifier
+ * forbids a packet pointer plus a variable (Spectre v1 hardening) and pointer - pointer.
+ * So the L4 ports, at the variable offset 14 + ihl * 4, are read with bpf_xdp_load_bytes,
+ * and the packet size comes from bpf_xdp_get_buff_len (both Linux 5.18).
  */
 
 #include "maps.h"
@@ -38,7 +41,7 @@ typedef struct xdp_packet       XdpPacket;
 struct xdp_packet {
   u32 saddr; /* source address, network order */
   u32 daddr; /* destination address, network order */
-  u32 s_pkt; /* packet size (data_end - data), for the byte counters */
+  u32 s_pkt; /* packet size (bpf_xdp_get_buff_len), for the byte counters */
   u16 sport; /* source port, host order (0 if not TCP/UDP) */
   u16 dport; /* destination port, host order (0 if not TCP/UDP) */
   u8  proto; /* IPPROTO_* */

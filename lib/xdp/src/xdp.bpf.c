@@ -26,11 +26,9 @@ static __always_inline XdpParseResult __xdp_parse(struct xdp_md* ctx, XdpPacket*
   if ((void*)(ip + 1) > data_end)
     return XDP_PARSE_SHORT;
 
-  /* IPv4 ihl is variable: first prove the fixed header fits, then ihl * 4. */
-  u32 ihl = (u32)ip->ihl * 4;
+  /* IPv4 ihl is variable (options): the L4 header starts at a computed offset. */
+  const u32 ihl = (u32)ip->ihl * 4;
   if (ihl < (u32)sizeof(struct iphdr))
-    return XDP_PARSE_SHORT;
-  if ((u8*)ip + ihl > (u8*)data_end)
     return XDP_PARSE_SHORT;
 
   pkt->saddr = ip->saddr;
@@ -38,18 +36,20 @@ static __always_inline XdpParseResult __xdp_parse(struct xdp_md* ctx, XdpPacket*
   pkt->proto = ip->protocol;
   pkt->sport = 0;
   pkt->dport = 0;
-  pkt->s_pkt = (u32)((long)data_end - (long)data);
+  pkt->s_pkt = (u32)bpf_xdp_get_buff_len(ctx); /* data_end - data is pointer - pointer: !root forbids it */
 
   /* Non-first fragment: the L4 header is absent, so only L3 checks apply. */
   if (bpf_ntohs(ip->frag_off) & IP_FRAG_OFF_MASK)
     return XDP_PARSE_FRAGMENT;
 
   if (ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP) {
-    void* l4 = (void*)((u8*)ip + ihl);
-    if ((u8*)l4 + 4 > (u8*)data_end)
+    /* Not ip + ihl: a packet pointer plus a variable needs CAP_PERFMON (Spectre v1
+     * hardening). The helper takes a plain offset and bounds-checks it itself, so the
+     * firewall loads with CAP_BPF + CAP_NET_ADMIN alone; a short header fails here. */
+    u16 ports[2];
+    if (bpf_xdp_load_bytes(ctx, (u32)sizeof(struct ethhdr) + ihl, ports, sizeof(ports)) != 0)
       return XDP_PARSE_SHORT;
 
-    u16* ports = l4;
     pkt->sport = bpf_ntohs(ports[0]);
     pkt->dport = bpf_ntohs(ports[1]);
   }
