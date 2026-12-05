@@ -24,6 +24,15 @@ static error8 __firewall_pin_path(const Firewall* fw, const char* name, char* pa
   return FW_OK;
 }
 
+/* A path that already exists holds a previous run's object, not this run's: pinning over it
+ * silently would leave tools (and an attacker) looking at maps the firewall no longer uses. */
+static void __firewall_pin_error(const char* path, const i32 ret) {
+  if (ret == -EEXIST)
+    error_emitf("fw: pin %s: already pinned by a previous run (remove the pin directory)", path);
+  else
+    error_emitf("fw: pin %s: %s", path, strerror(-ret));
+}
+
 // ================# PUBLIC #================
 
 error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
@@ -152,8 +161,8 @@ error8 firewall_pin(Firewall* fw) {
       return err;
 
     const int ret = bpf_link__pin(links[i].link, path);
-    if (ret != 0 && ret != -EEXIST) {
-      error_emitf("fw: pin %s: %s", path, strerror(-ret));
+    if (ret != 0) {
+      __firewall_pin_error(path, ret);
       return __firewall_errno(ret, FW_ERR_PIN);
     }
 
@@ -368,8 +377,8 @@ error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
     return err;
 
   const int ret = bpf_map__pin(map, path);
-  if (ret != 0 && ret != -EEXIST) {
-    error_emitf("fw: pin %s: %s", path, strerror(-ret));
+  if (ret != 0) {
+    __firewall_pin_error(path, ret);
     return __firewall_errno(ret, FW_ERR_PIN);
   }
 
