@@ -243,6 +243,21 @@ The tests also need `iproute2`, `iputils-ping`, `python3`, `nftables`,
 `ethtool` and `libcap2-bin` (`capsh`), and the benchmark the `pktgen`
 module (`linux-modules-extra-$(uname -r)` on kernels that do not ship it).
 
+## Known issues (TODO)
+
+Found by code review after the test suites passed: the suites check that each
+rule works (conformance), not that it cannot be evaded. None is fixed yet;
+each should get an evasion test in `tests/run.sh` that fails before its fix.
+
+| # | Issue | Where | Severity |
+|---|-------|-------|----------|
+| 1 | Tiny-fragment bypass of `port` rules: a first fragment cut before the ports is passed (no CIDR check either); its later fragments only meet the CIDR check, and reassembly delivers the packet to the denied port | `lib/xdp/src/xdp.bpf.c`, `fw_xdp` | high |
+| 2 | UDP egress bypass at layer 2: only `connect`/`bind` are hooked, so `sendto()` on an unconnected UDP socket reaches a guarded network; raw sockets bypass all socket hooks | `lib/cgroup/src/cgroup.bpf.c` | high |
+| 3 | IPv6 and VLAN-tagged frames pass layer 1 unfiltered | `__xdp_parse` | high where the host has IPv6 |
+| 4 | The rate limit is per source and per CPU: spoofed sources each get a full burst, N CPUs allow N× the rate | `__xdp_over_rate` | medium |
+| 5 | Fails open: without `-p`, every program detaches when `fw` exits or crashes | `src/main.c` | medium |
+| 6 | Map tamper: a root-uid process with only `CAP_BPF` can edit the pinned maps (M5) | deployment | medium |
+
 ## More on eBPF
 
 A longer technical introduction — verifier internals, hook-by-hook

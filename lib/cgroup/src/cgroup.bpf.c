@@ -100,7 +100,11 @@ static __always_inline i32 __cgroup_bind(struct bpf_sock_addr* ctx, const u32 da
 // ================# PROGRAMS #================
 
 /* Both families are hooked: an IPv6 socket (including a v4-mapped address)
- * would otherwise walk around every IPv4 rule. */
+ * would otherwise walk around every IPv4 rule.
+ *
+ * TODO (security): only connect() and bind() are hooked. An unconnected UDP socket reaches a
+ * guarded network with sendto() alone; guard cgroup/sendmsg4 and sendmsg6 the same way.
+ * Raw sockets bypass every socket hook: workloads must not hold CAP_NET_RAW. */
 
 SEC("cgroup/connect4")
 i32 fw_connect4(struct bpf_sock_addr* ctx) {

@@ -126,6 +126,8 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
+  /* TODO (security): without -p the firewall fails open: every program detaches when fw exits
+   * or crashes. Decide whether pinning should be the default. */
   err = firewall_attach(fw);
   if (err != FW_OK)
     goto fail;

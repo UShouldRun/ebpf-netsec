@@ -89,6 +89,8 @@ static __always_inline bool __xdp_match_port(const XdpPacket* pkt, u32* rule_id)
   return true;
 }
 
+/* TODO (security): the bucket is per source and per CPU, so a flood from spoofed sources gets a
+ * fresh full burst per address, and N CPUs allow N times the rate. Add a global limit beside it. */
 static __always_inline bool __xdp_over_rate(const XdpPacket* pkt, u32* rule_id) {
   u32 zero = 0;
   FwRateCfg* cfg = bpf_map_lookup_elem(&fw_rate_cfg, &zero);
@@ -153,6 +155,12 @@ i32 fw_xdp(struct xdp_md* ctx) {
       return XDP_PASS;
     reason = FW_REASON_CIDR;
   } else if (res != XDP_PARSE_OK) {
+    /* TODO (security): a first fragment cut short before the ports passes here unchecked and
+     * its later fragments only meet the CIDR check, so reassembly delivers it to a denied port
+     * (tiny-fragment attack). Short TCP/UDP first fragments must be dropped, and the CIDR
+     * check must run on every IPv4 packet before anything is passed.
+     * TODO (security): IPv6 and VLAN-tagged frames also pass every rule from here; offer a
+     * fail-closed mode for what the parser cannot read, then parse IPv6. */
     return XDP_PASS; /* truncated or not IPv4: let the stack decide */
   } else {
     if (__xdp_match_cidr(&pkt, &rule_id))

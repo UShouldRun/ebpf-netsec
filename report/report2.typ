@@ -455,6 +455,37 @@ used. The controller now refuses such a directory.
 
 #todo[Expand and connect to §5 of Assignment \#1 (mitigations).]
 
+== Known bypasses (code review, not yet fixed)
+
+The test suites are conformance tests: they check that each rule does
+what it says, with well-formed traffic. A review of the code with an
+attacker's eye, after they passed, found bypasses they do not exercise.
+#todo[Fix 1 and 2, add an evasion test per item to `tests/run.sh`
+(failing before the fix, passing after), and report the results here;
+keep 3–6 as limitations or fix them.]
+
++ *Tiny-fragment attack on `port` rules (high).* A first IPv4 fragment
+  cut short before the L4 ports is parsed as "truncated" and passed,
+  without even the CIDR check; its later fragments carry no L4 header
+  and meet only the CIDR check. The kernel reassembles them and the
+  packet reaches the denied port: the classic tiny-fragment evasion.
+  Fix: drop TCP/UDP first fragments too short to hold the ports, and
+  apply the CIDR check to every IPv4 packet before passing anything.
++ *UDP egress bypass at layer 2 (high).* Only `connect` and `bind` are
+  hooked. A denied workload can `sendto()` a guarded network from an
+  unconnected UDP socket, which never calls `connect()`. Fix: guard
+  `cgroup/sendmsg4` and `sendmsg6` the same way. Raw sockets bypass
+  every socket hook, so workloads must not hold `CAP_NET_RAW`.
++ *IPv6 and VLAN-tagged frames (high where reachable).* Layer 1 parses
+  only untagged IPv4 and passes everything else. Fix: a fail-closed
+  mode for unparsed traffic, then IPv6 parsing.
++ *Rate limit (medium).* Per source and per CPU: a flood from spoofed
+  sources gets a full burst per address, and N CPUs allow N× the rate.
+  Fix: a global limit beside the per-source one.
++ *Fail-open (medium).* Without `-p`, every program detaches when `fw`
+  exits or crashes, so protection ends with the controller.
++ *Map tamper (medium).* As measured in §5.3.
+
 - *Map tamper by a root-uid process with `CAP_BPF`.* Run the
   controller under a dedicated non-root user (the audit shows it
   works) and give the pin directory to that user, so other root-uid
@@ -478,9 +509,12 @@ used. The controller now refuses such a directory.
 
 - *Environment:* one host, a veth pair, synthetic /32 rules; see the
   note in §4. Absolute rates do not carry over to a NIC.
-- *IPv6:* layer 1 passes IPv6 unfiltered and layer 2 does not guard
-  native IPv6 destinations (v4-mapped addresses are covered).
-- *Rate limit:* enforced per CPU, not per host.
+- *IPv6 and VLANs:* layer 1 passes IPv6 and VLAN-tagged frames
+  unfiltered, and layer 2 does not guard native IPv6 destinations
+  (v4-mapped addresses are covered).
+- *Evasion:* the bypasses of §7.1 are open. #todo[Close or keep each.]
+- *Rate limit:* enforced per source and per CPU, not per host, so it
+  does not stop a spoofed-source flood.
 - *Update model:* adding one rule reloads the whole rule file.
 - *Sampling:* the drop log samples 1 in 1024 drops, which is why no
   events were lost; a full log under flood would lose events, and the
