@@ -485,8 +485,9 @@ used. The controller now refuses such a directory.
 - *Sampling:* the drop log samples 1 in 1024 drops, which is why no
   events were lost; a full log under flood would lose events, and the
   counter that reports them is the safeguard.
-- *Reproducibility:* #todo[M6, a fresh VM built from the README, is
-  still to run.]
+- *Reproducibility:* M6, a fresh VM built from the README alone, has a
+  harness (`vm/run.sh`) but has not been run yet. #todo[Run M6 and
+  report it here and in §9.]
 
 = Reproducibility
 
@@ -504,7 +505,18 @@ sudo bench/run.sh        # M4: results.csv, summary.md, env.txt
 
 The benchmark run reported here is kept in `results/m4-20261205/`
 (raw measurements, summary and environment).
-#todo[Add the M6 fresh-VM run and the commit hash the results were produced from.]
+
+`vm/run.sh` is the M6 check that the README is enough: it boots the
+official Ubuntu 24.04 cloud image, hands it the committed tree
+(`git archive HEAD`) on a cloud-init seed, installs only what the README
+lists, then builds and runs M3, M5 and one benchmark run, and returns a
+log and exit status per step. Writing it already exposed one README gap:
+on Ubuntu, `bpftool` needs `linux-tools-common` and
+`linux-tools-$(uname -r)`, which were not listed.
+#todo[M6: install `qemu-system-x86` and `qemu-utils`, run `vm/run.sh`
+(no root needed, only `/dev/kvm` access; about 15–25 min), fix any README
+gap it finds, and report the result with the commit hash it ran
+(`results/commit`).]
 
 = Ethical and legal considerations
 

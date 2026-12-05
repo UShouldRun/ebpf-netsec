@@ -225,6 +225,8 @@ pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
 
 ### Reproducibility on a fresh VM (M6)
 
+> **TODO:** this harness has not been run end to end yet.
+
 ```sh
 sudo apt install qemu-system-x86 qemu-utils xorriso   # host, once
 vm/run.sh                                             # not root; needs /dev/kvm
