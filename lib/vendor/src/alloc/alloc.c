@@ -90,7 +90,9 @@ void* arena_realloc(Arena* arena, void* ptr, const u64 s_realloc) {
   if (ptr == NULL)
     return arena_alloc(arena, s_realloc);
 
-  if (!__arena_ptr_in_arena(arena, ptr))
+  // Validate on a copy: the new block must come from the head, which keeps the node count.
+  Arena* owner = arena;
+  if (!__arena_valid_alloc(&owner, ptr))
     return NULL;
 
   void* new_ptr = arena_alloc(arena, s_realloc);
@@ -203,14 +205,26 @@ Pool* pool_create(const u64 s_pool, const u64 s_block, const u64 max_nodes) {
   pool->s_pool  = __alloc_utils_next_power_2(s_pool);
   pool->s_block = __alloc_utils_next_power_2(s_block);
 
-  const u64 s_fl_arena = __alloc_utils_min(MB(10), __alloc_utils_max(KB(1), pool->s_pool / 100));
-  pool->fl_arena = arena_create(s_fl_arena, 5);
+  // At most ceil(blocks / 2) descriptors are ever live (see alloc_private.h);
+  // + 2 nodes: the partial last node and the tail each node wastes.
+  const u64
+    s_fl_arena   = __alloc_utils_min(MB(10), __alloc_utils_max(KB(1), pool->s_pool / 100)),
+    s_fl_need    = (pool->s_pool / pool->s_block / 2 + 1) * (S_WORD + sizeof(struct free_region)),
+    max_fl_nodes = s_fl_need / s_fl_arena + 2;
+
+  pool->fl_arena = arena_create(s_fl_arena, max_fl_nodes);
+  if (pool->fl_arena == NULL) {
+    free(pool);
+    return NULL;
+  }
 
   pool->free_list = NULL;
+  pool->spare     = NULL;
   __pool_free_region_append(pool, pool->s_pool / pool->s_block, 0);
 
   pool->memory = calloc(1, __pool_size_memory(pool));
   if (pool->memory == NULL) {
+    arena_destroy(pool->fl_arena);
     free(pool);
     return NULL;
   }
@@ -274,7 +288,9 @@ void* pool_realloc(Pool* pool, void* ptr, const u64 s_realloc) {
   if (ptr == NULL)
     return pool_alloc(pool, s_realloc);
   
-  if (!__pool_ptr_in_pool(pool, ptr))
+  // Validate on a copy: the new block must come from the head, which keeps the node count.
+  Pool* owner = pool;
+  if (!__pool_valid_alloc(&owner, ptr))
     return NULL;
 
   void* new_ptr = pool_alloc(pool, s_realloc);
@@ -378,8 +394,9 @@ bool pool_reset(Pool* pool) {
 
   for (Pool* node = pool; node != NULL; node = node->next) {
     arena_reset(node->fl_arena);
+    node->spare = NULL;
 
-    node->free_list = (FreeRegion*)arena_alloc(node->fl_arena, sizeof(struct free_region));
+    node->free_list = __pool_region_new(node);
     assert(node->free_list != NULL);
 
     *node->free_list = (FreeRegion){
@@ -450,7 +467,7 @@ bool __arena_ptr_in_arena(const Arena* arena, const void* ptr) {
 
   return 
     alloc_start >= arena_base_ptr && 
-    alloc_end   <  arena_end_ptr;
+    alloc_end   <= arena_end_ptr;
 }
 
 bool __arena_valid_alloc(Arena** arena, const void* ptr) {
@@ -460,7 +477,7 @@ bool __arena_valid_alloc(Arena** arena, const void* ptr) {
     return false; 
 
   for (Arena* node = *arena; node != NULL; node = node->next) {
-    if (!__arena_ptr_in_arena(*arena, ptr))
+    if (!__arena_ptr_in_arena(node, ptr))
       continue;
 
     *arena = node;
@@ -500,7 +517,7 @@ bool __pool_valid_alloc(Pool** pool, const void* ptr) {
     return false; 
 
   for (Pool* node = *pool; node != NULL; node = node->next) {
-    if (!__pool_ptr_in_pool(*pool, ptr))
+    if (!__pool_ptr_in_pool(node, ptr))
       continue;
 
     *pool = node;
@@ -518,13 +535,13 @@ bool __pool_ptr_in_pool(const Pool* pool, const void* ptr) {
 
   const u8
     *pool_base_ptr = __pool_get_base_ptr(pool),
-    *pool_end_ptr  = __alloc_utils_ptr_incr(pool_base_ptr, pool->s_pool),
+    *pool_end_ptr  = __alloc_utils_ptr_incr(pool_base_ptr, __pool_size_memory(pool)), // blocks + size headers
     *alloc_start   = ptr,
     *alloc_end     = __alloc_utils_ptr_incr(ptr, s_alloc);
 
   return 
     alloc_start >= pool_base_ptr && 
-    alloc_end   <  pool_end_ptr;
+    alloc_end   <= pool_end_ptr;
 }
 
 bool __pool_free_region_find(Pool* pool, const u64 blocks, u64* index) {
@@ -548,6 +565,7 @@ bool __pool_free_region_find(Pool* pool, const u64 blocks, u64* index) {
 
     if (region->s_blocks == 0) {
       __pool_unlink_region(pool, region);
+      __pool_region_release(pool, region);
     } else {
       for (
         ;
@@ -579,7 +597,7 @@ void __pool_free_region_append(Pool* pool, const u64 s_blocks, const u64 start_b
     prev  = *node, *node = (*node)->next
   );
 
-  *node = (FreeRegion*)arena_alloc(pool->fl_arena, sizeof(struct free_region));
+  *node = __pool_region_new(pool);
   assert(*node != NULL);
 
   **node = (FreeRegion) {
@@ -617,6 +635,7 @@ bool __pool_free_region_update(Pool* pool, u64 index, u64 blocks) {
     __pool_unlink_region(pool, right);
 
     left->s_blocks += blocks + right->s_blocks;
+    __pool_region_release(pool, right);
     
     __pool_insert_region_sorted(pool, left);
 
@@ -643,7 +662,7 @@ bool __pool_free_region_update(Pool* pool, u64 index, u64 blocks) {
   }
 
   // 3. No neighbors: Create a brand new region
-  FreeRegion* region = (FreeRegion*)arena_alloc(pool->fl_arena, sizeof(struct free_region));
+  FreeRegion* region = __pool_region_new(pool);
   assert(region);
 
   *region = (FreeRegion){
@@ -692,6 +711,28 @@ void __pool_insert_region_sorted(Pool* pool, FreeRegion* region) {
 
   if (curr)
     curr->prev = region;
+}
+
+FreeRegion* __pool_region_new(Pool* pool) {
+  assert(pool != NULL);
+
+  FreeRegion* region = pool->spare;
+  if (region != NULL) {
+    pool->spare = region->next;
+    return region;
+  }
+
+  return (FreeRegion*)arena_alloc(pool->fl_arena, sizeof(struct free_region));
+}
+
+void __pool_region_release(Pool* pool, FreeRegion* region) {
+  assert(pool != NULL);
+  assert(region != NULL);
+
+  // Already unlinked from free_list: only next is meaningful on the spare list.
+  region->prev = NULL;
+  region->next = pool->spare;
+  pool->spare  = region;
 }
 
 static inline u64 __pool_size_memory(const Pool* pool) {

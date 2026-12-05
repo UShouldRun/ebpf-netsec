@@ -17,7 +17,10 @@
  * in ascending order of size (s_blocks).
  *
  * - Metadata Management: To avoid system heap fragmentation, the Pool's `FreeRegion` descriptors 
- * are allocated from an internal Arena (`fl_arena`).
+ * are allocated from an internal Arena (`fl_arena`). A descriptor that leaves the free list
+ * (region used up, or merged into a neighbour) goes on `spare` and is reused before `fl_arena`
+ * grows. Free regions are never adjacent, so a node needs at most ceil(blocks / 2) of them;
+ * `fl_arena` is allowed enough nodes for that, allocated only when fragmentation gets there.
  *
  * - Why: This hybrid approach ensures that the "meta-memory" for the free list is just as 
  * stable and contiguous as the data memory itself, preventing "fragmentation of the 
@@ -46,7 +49,8 @@ struct pool {
     max_nodes;
 
   Arena* fl_arena;
-  FreeRegion* free_list;
+  FreeRegion* free_list,
+            * spare; // unlinked descriptors, reused before fl_arena grows
 
   void* memory;
 
@@ -85,6 +89,8 @@ bool                    __pool_free_region_update   (Pool* pool, const u64 index
 static inline u64       __pool_region_end           (const FreeRegion* region);
 void                    __pool_unlink_region        (Pool* pool, FreeRegion* regiona);
 void                    __pool_insert_region_sorted (Pool* pool, FreeRegion* region);
+FreeRegion*             __pool_region_new           (Pool* pool);
+void                    __pool_region_release       (Pool* pool, FreeRegion* region);
 
 static inline u64       __pool_size_memory          (const Pool* pool);
 static inline u64       __pool_bytes_to_block       (const Pool* pool, const u64 bytes);
