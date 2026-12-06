@@ -33,6 +33,15 @@ struct {
   __type(value, FwRule);
 } fw_cidr SEC(".maps") __weak;
 
+/* fw_cidr6: IPv6 CIDR blocklist (layer 1), lookup prefixlen = 128. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __uint(max_entries, FW_MAX_CIDR);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, FwCidr6Key);
+  __type(value, FwRule);
+} fw_cidr6 SEC(".maps") __weak;
+
 /* fw_ports: port/protocol denylist (layer 1), exact match. */
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
@@ -41,10 +50,10 @@ struct {
   __type(value, FwRule);
 } fw_ports SEC(".maps") __weak;
 
-/* fw_rate_cfg: rate limiter configuration (layer 1), single slot. */
+/* fw_rate_cfg: rate limiter configuration (layer 1), one slot per FwRateSlot. */
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
-  __uint(max_entries, 1);
+  __uint(max_entries, FW_RATE_SLOTS);
   __type(key, u32);
   __type(value, FwRateCfg);
 } fw_rate_cfg SEC(".maps") __weak;
@@ -59,6 +68,25 @@ struct {
   __type(key, u32); /* source address, network order */
   __type(value, FwRateState);
 } fw_rate SEC(".maps") __weak;
+
+/* fw_rate6: per-source token bucket for IPv6, keyed by the source /64.
+ * One host owns a whole /64, so a per-address bucket would be free to dodge. */
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+  __uint(max_entries, FW_MAX_RATE);
+  __type(key, u64); /* first 64 bits of the source address */
+  __type(value, FwRateState);
+} fw_rate6 SEC(".maps") __weak;
+
+/* fw_rate_global: one bucket for all sources together, so spoofed sources
+ * (a fresh bucket each) cannot multiply the allowed rate. Per-CPU: the
+ * limit is per CPU, like the per-source one. */
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, u32);
+  __type(value, FwRateState);
+} fw_rate_global SEC(".maps") __weak;
 
 // ================# LAYER 2 #================
 

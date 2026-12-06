@@ -15,7 +15,10 @@
  *
  * * Lifecycle:
  * - firewall_open:   open skeleton → resize maps → load (the verifier runs here).
- * - firewall_attach: XDP on the interface, connect4/6 and bind4/6 on the cgroup.
+ * - firewall_attach: XDP on the interface, connect4/6, sendmsg4/6 and bind4/6 on the cgroup.
+ * Call it after the rules are in the maps: attaching first would run the programs on
+ * empty maps, and everything would pass until the rules land.
+ * - firewall_verify: re-attach anything detached from outside (tamper repair).
  * - firewall_pin:    pin links and maps in bpffs, so the firewall outlives
  * the controller and a restarted controller can reuse the maps (no reload).
  * - firewall_close:  detach and free (pinned objects stay in bpffs).
@@ -25,9 +28,12 @@
 
 enum fw_map {
   FW_MAP_CIDR = 0,
+  FW_MAP_CIDR6,
   FW_MAP_PORTS,
   FW_MAP_RATE_CFG,
   FW_MAP_RATE,
+  FW_MAP_RATE6,
+  FW_MAP_RATE_GLOBAL,
   FW_MAP_CG_CONNECT,
   FW_MAP_CG_BIND,
   FW_MAP_CG_GUARD,
@@ -62,6 +68,7 @@ void   firewall_close  (Firewall* fw);
 
 i32    firewall_map_fd (const Firewall* fw, const FwMap map);
 u32    firewall_map_max(const Firewall* fw, const FwMap map); /* max_entries, 0 if unknown */
-bool   firewall_layer2 (const Firewall* fw);                  /* cgroup hooks attached */
+bool   firewall_layer2 (const Firewall* fw);                  /* layer 2 requested (cgroup given) */
+error8 firewall_verify (Firewall* fw, u32* repaired);         /* re-attach what was detached; counts repairs */
 
 #endif // !__FIREWALL_H__

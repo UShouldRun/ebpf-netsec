@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
-#include <alloc/alloc.h>
 #include <string8/string8.h>
 
 #include "utils.h"
@@ -19,13 +18,15 @@
  * * Policy lives in maps: applying rules never reloads or re-attaches a program.
  *
  * * Rule file (one rule per line, '#' starts a comment):
- * - cidr    <a.b.c.d/len>                     layer 1, drop source prefix
- * - port    <tcp|udp> <port>                  layer 1, drop destination port
- * - rate    <pps> <burst>                     layer 1, per-source token bucket
- * - connect <cgroup-path> <a.b.c.d/len> [<tcp|udp> <port>]
- *                                             layer 2, allow-list connect(2): the network
- *                                             (or that port on it) becomes guarded, and
- *                                             only allow-listed cgroups may reach it
+ * - cidr    <a.b.c.d/len | x:y::/len>         layer 1, drop source prefix
+ * - port    <tcp|udp> <port>                  layer 1, drop destination port (both families)
+ * - rate    <pps> <burst>                     layer 1, per-source token bucket (IPv6: per /64)
+ * - rate-global <pps> <burst>                 layer 1, one bucket for all sources together,
+ *                                             so spoofed sources cannot multiply the rate
+ * - connect <cgroup-path> <cidr> [<tcp|udp> <port>]
+ *                                             layer 2, allow-list connect(2) and UDP sendto(2):
+ *                                             the network (or that port on it, IPv4 or IPv6)
+ *                                             becomes guarded, only allow-listed cgroups reach it
  * - bind    <tcp|udp> <port>                  layer 2, deny bind(2) on host service ports
  *
  * * Each rule gets a rule id (its index among the rules) that keys fw_counters;
@@ -38,9 +39,16 @@
  * - A file without a `rate` line disables the rate limit. Counters restart from zero,
  * since rule ids are line positions and may now name different rules.
  *
- * * Memory: one Arena holds the whole rule load (file buffer, split lines, tokens) and is
- * reset after it, so a reload (e.g. on SIGHUP) never grows the controller.
- * - arena_alloc refuses a single allocation > s_arena: size it from the file (see load_rules).
+ * * Audit (controller_audit, every few seconds; tamper repair):
+ * - After every apply the controller keeps a digest of each policy map (keys and values,
+ * generation masked out). The audit re-reads the maps and compares; it writes nothing
+ * while they match.
+ * - A map that differs was changed from outside (bpftool, bpf_map_get_fd_by_id): the rules
+ * are re-applied from memory as a new generation, which restores deleted and changed
+ * entries, and the sweep removes injected ones. Counters are kept.
+ *
+ * * Memory: the rule file is kept in one malloc'd buffer (tokens point into it) for the
+ * audit; a reload swaps it only once the new file has validated.
  */
 
 struct ring_buffer; /* libbpf, opaque */
@@ -50,15 +58,19 @@ typedef struct controller Controller;
 struct controller {
   Firewall* fw;                /* the loaded firewall it drives */
   struct ring_buffer* events;  /* consumer of the drop log */
-  Arena* arena;                /* rule-load scratch, reset after every load */
+  u8* rules;                   /* the loaded rule file, kept for the audit */
+  u64 s_rules_buf;             /* its size in bytes */
   u32 s_rules;                 /* rules loaded = next rule id */
   u32 gen;                     /* load generation, stamped on every map entry */
   bool dry_run;                /* parse and validate only: the rule handlers skip map writes */
+  bool audit;                  /* re-applying from memory after a tamper was seen */
+  u64 digest[FW_MAP_COUNT];    /* policy maps as the last apply left them */
   volatile bool running;       /* cleared by the signal handler (main.c uses it) */
 };
 
 error8 controller_init          (Controller* ctl, Firewall* fw);
 error8 controller_load_rules    (Controller* ctl, const str8 path);
+error8 controller_audit         (Controller* ctl, u32* repaired); /* maps changed from outside, repaired */
 error8 controller_dump_counters (Controller* ctl, FILE* file);
 error8 controller_poll          (Controller* ctl, const i32 timeout_ms);
 void   controller_free          (Controller* ctl);

@@ -41,7 +41,7 @@ GCLDFLAGS   = -Wl,--gc-sections
 DEPFLAGS    = -MMD -MP
 
 CFLAGS      = -Wall -Werror -Wpedantic -Wno-overlength-strings -O2 -g $(GCFLAGS) $(DEPFLAGS) $(INCLUDES)
-BPF_CFLAGS  = -Wall -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(DEPFLAGS) $(INCLUDES)
+BPF_CFLAGS  = -Wall -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(DEPFLAGS) $(INCLUDES) $(BPF_EXTRA)
 LDFLAGS     = $(GCLDFLAGS)
 LDLIBS      = $(LIBS_SYS) -lbpf -lelf -lz
 
@@ -60,7 +60,7 @@ SKEL        = $(BUILDDIR)/$(TARGET_NAME).skel.h
 
 report     ?= 2
 
-.PHONY: all bpf clean zip install-libs
+.PHONY: all bpf clean zip check install-libs
 
 all: $(TARGET)
 
@@ -98,6 +98,11 @@ $(TARGET): $(OBJS) $(VENDOR_OBJS)
 
 $(BUILDDIR):
 	mkdir -p $@
+
+# Parser self-check: no root, no BPF (asserts stay on: no -DNDEBUG)
+check: $(BUILDDIR)/maps.o $(BUILDDIR)/error.o $(VENDOR_OBJS)
+	$(CC) $(CFLAGS) tests/maps_test.c $^ -o $(BUILDDIR)/maps_test $(LDLIBS)
+	$(BUILDDIR)/maps_test
 
 clean:
 	rm -rf $(BUILDDIR)

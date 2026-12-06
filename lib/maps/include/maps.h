@@ -28,18 +28,33 @@ enum fw_reason {
   FW_REASON_CIDR,                    /* layer 1 */
   FW_REASON_PORT,
   FW_REASON_RATE,
-  FW_REASON_CONNECT,                 /* layer 2 */
-  FW_REASON_BIND
+  FW_REASON_CONNECT,                 /* layer 2: connect(2) or UDP sendto(2) */
+  FW_REASON_BIND,
+  FW_REASON_RATE_GLOBAL,             /* layer 1, after RATE: total across sources */
+  FW_REASON_EVASIVE                  /* layer 1: IPv6 extension chain too long to find L4 */
+};
+
+/* Address family tag in events (not AF_*: no libc headers on the kernel side). */
+#define FW_FAMILY_IPV4 4
+#define FW_FAMILY_IPV6 6
+
+/* fw_rate_cfg slots. */
+enum fw_rate_slot {
+  FW_RATE_SOURCE = 0,                /* per source (IPv4 address, IPv6 /64) */
+  FW_RATE_GLOBAL,                    /* total, every source together */
+  FW_RATE_SLOTS                      /* keep last */
 };
 
 /* fw_stats slots: firewall-wide counters that belong to no rule. */
 enum fw_stat {
   FW_STAT_RB_LOST = 0,               /* drop-log events lost: ring buffer full */
+  FW_STAT_EVASIVE,                   /* IPv6 packets dropped: extension chain too long */
   FW_STAT_COUNT                      /* keep last */
 };
 
 typedef enum   fw_reason     FwReason;
 typedef struct fw_cidr_key   FwCidrKey;
+typedef struct fw_cidr6_key  FwCidr6Key;
 typedef struct fw_port_key   FwPortKey;
 typedef struct fw_dst_key    FwDstKey;
 typedef struct fw_guard      FwGuard;
@@ -55,6 +70,11 @@ struct fw_cidr_key {
   u32 addr;      /* IPv4 address, network order (as read from struct iphdr) */
 };
 
+struct fw_cidr6_key {
+  u32 prefixlen; /* 0..128 */
+  u32 addr[4];   /* IPv6 address, network order (as in struct ipv6hdr) */
+};
+
 struct fw_port_key {
   u16 port;  /* destination port, host order */
   u8  proto; /* IPPROTO_TCP / IPPROTO_UDP */
@@ -68,14 +88,17 @@ struct fw_rule {
 
 /* A guarded destination (layer 2): network, optionally narrowed to one port.
  * LPM trie key: port and proto come first and are always matched in full,
- * so prefixlen = FW_DST_FIXED_BITS + the CIDR length. port = proto = 0 means any port. */
+ * so prefixlen = FW_DST_FIXED_BITS + the address prefix length. port = proto = 0 means any port.
+ * One trie for both families: IPv4 is stored IPv4-mapped (::ffff:a.b.c.d, prefix 96 + len),
+ * which is also what an IPv6 socket connecting to an IPv4 host presents. */
 #define FW_DST_FIXED_BITS 32
+#define FW_DST_V4_BITS    96 /* bits of the ::ffff:0:0/96 prefix */
 struct fw_dst_key {
-  u32 prefixlen; /* FW_DST_FIXED_BITS + CIDR prefix length */
+  u32 prefixlen; /* FW_DST_FIXED_BITS + address prefix length */
   u16 port;      /* destination port, host order; 0 = any */
   u8  proto;     /* IPPROTO_TCP / IPPROTO_UDP; 0 = any */
   u8  pad;       /* zeroed: part of the matched bits */
-  u32 addr;      /* network, network order, host bits zeroed */
+  u32 addr[4];   /* IPv6 (or IPv4-mapped) network, network order, host bits zeroed */
 };
 
 /* fw_cg_guard value: the rule whose counter takes the denies, and the exact
@@ -89,7 +112,6 @@ struct fw_guard {
 struct fw_cgroup_key {
   u64 cgroup_id;          /* workload identity: inode of its cgroup v2 directory */
   struct fw_dst_key dst;  /* the guard's destination, byte-for-byte */
-  u32 pad;                /* explicit padding to 24 bytes, zeroed */
 };
 
 struct fw_rate_cfg {
@@ -112,28 +134,32 @@ struct fw_counter {
 struct fw_event {
   u64 ts_ns;     /* when the drop happened */
   u64 cgroup_id; /* workload that was denied (0 on layer 1) */
-  u32 rule_id;   /* rule that matched */
-  u32 saddr;     /* source address, network order */
-  u32 daddr;     /* destination address, network order */
+  u32 rule_id;   /* rule that matched (FW_RULE_NONE: none, see reason) */
+  u32 saddr[4];  /* source address, network order; IPv4 in saddr[0] */
+  u32 daddr[4];  /* destination address, network order; IPv4 in daddr[0] */
   u16 sport;     /* source port, host order */
   u16 dport;     /* destination port, host order */
   u8  proto;     /* IPPROTO_* */
   u8  reason;    /* FwReason: which check dropped it */
-  u8  pad[6];    /* explicit padding to 40 bytes */
+  u8  family;    /* FW_FAMILY_IPV4 / FW_FAMILY_IPV6 */
+  u8  pad[5];    /* explicit padding to 64 bytes */
 };
+
+#define FW_RULE_NONE 0xFFFFFFFFu /* event not tied to a rule (e.g. FW_REASON_EVASIVE) */
 
 /* Both compilers must agree byte for byte; a drift here silently corrupts
  * lookups (hash keys) or the ring buffer records. */
 _Static_assert(sizeof(struct fw_cidr_key) == 8,   "FwCidrKey ABI changed");
+_Static_assert(sizeof(struct fw_cidr6_key) == 20, "FwCidr6Key ABI changed");
 _Static_assert(sizeof(struct fw_port_key) == 4,   "FwPortKey ABI changed");
 _Static_assert(sizeof(struct fw_rule) == 8,       "FwRule ABI changed");
-_Static_assert(sizeof(struct fw_dst_key) == 12,    "FwDstKey ABI changed");
-_Static_assert(sizeof(struct fw_guard) == 20,      "FwGuard ABI changed");
-_Static_assert(sizeof(struct fw_cgroup_key) == 24, "FwCgroupKey ABI changed");
+_Static_assert(sizeof(struct fw_dst_key) == 24,    "FwDstKey ABI changed");
+_Static_assert(sizeof(struct fw_guard) == 32,      "FwGuard ABI changed");
+_Static_assert(sizeof(struct fw_cgroup_key) == 32, "FwCgroupKey ABI changed");
 _Static_assert(sizeof(struct fw_rate_cfg) == 24,  "FwRateCfg ABI changed");
 _Static_assert(sizeof(struct fw_rate_state) == 16, "FwRateState ABI changed");
 _Static_assert(sizeof(struct fw_counter) == 16,   "FwCounter ABI changed");
-_Static_assert(sizeof(struct fw_event) == 40,     "FwEvent ABI changed");
+_Static_assert(sizeof(struct fw_event) == 64,     "FwEvent ABI changed");
 
 #ifndef __bpf__
 
@@ -145,6 +171,8 @@ _Static_assert(sizeof(struct fw_event) == 40,     "FwEvent ABI changed");
 
 u32    maps_percpu_size  (const u32 s_value);                 /* nr_cpus * round_up(s_value, 8) */
 error8 maps_cidr_parse   (const str8 str, FwCidrKey* key);    /* "a.b.c.d/len" */
+error8 maps_cidr6_parse  (const str8 str, FwCidr6Key* key);   /* "x:y::/len" */
+error8 maps_dst_parse    (const str8 str, FwDstKey* key);     /* either family; port/proto left 0 */
 error8 maps_proto_parse  (const str8 str, u8* proto);         /* "tcp" | "udp" */
 error8 maps_counter_sum  (const i32 fd, const u32 rule_id, FwCounter* out);
 

@@ -14,7 +14,7 @@
  * @file main.c
  * @brief fw: two-layer eBPF firewall controller
  *
- * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-v]
+ * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-t <secs>] [-v]
  *
  * Messages go through the journal (OdenJournal): flushed to stderr after each step.
  *
@@ -49,10 +49,11 @@ static f64 ms_since(const struct timespec start) {
 
 static void usage(const str8 name) {
   fprintf(stderr,
-    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-v]\n"
+    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-t <secs>] [-v]\n"
     "  -c  cgroup v2 directory for layer 2 (omit to run layer 1 only)\n"
     "  -g  generic (SKB) XDP mode; without it, native mode or fail\n"
     "  -n  CIDR map size (benchmarks: 1000, 10000, 100000)\n"
+    "  -t  tamper audit every <secs> seconds (default 1, 0 = off for benchmarks)\n"
     "  -v  verbose: debug messages, libbpf output and call sites\n"
     "signals: HUP reloads the rules, USR1 prints the counters\n",
     STR8_FMT(name)
@@ -62,10 +63,11 @@ static void usage(const str8 name) {
 i32 main(i32 argc, char** argv) {
   FirewallOpts opts = {0};
   str8 rules = STR8_NULL;
+  i64 audit_secs = 1;
   bool verbose = false;
 
   i32 opt;
-  while ((opt = getopt(argc, argv, "i:c:r:p:gn:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "i:c:r:p:gn:t:vh")) != -1) {
     switch (opt) {
       case 'i': {
         opts.ifname = arg_str8(optarg);
@@ -102,6 +104,16 @@ i32 main(i32 argc, char** argv) {
         opts.s_cidr = (u32)n;
         break;
       }
+      case 't': {
+        char* end = NULL;
+        errno = 0;
+        audit_secs = (i64)strtol(optarg, &end, 10);
+        if (errno != 0 || end == optarg || *end != '\0' || audit_secs < 0) {
+          fprintf(stderr, "fw: -t needs seconds >= 0, got '%s'\n", optarg); /* before the journal */
+          return EXIT_FAILURE;
+        }
+        break;
+      }
       default: {
         usage(arg_str8(argv[0]));
         return EXIT_FAILURE;
@@ -126,22 +138,8 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
-  /* TODO (security): without -p the firewall fails open: every program detaches when fw exits
-   * or crashes. Decide whether pinning should be the default. */
-  err = firewall_attach(fw);
-  if (err != FW_OK)
-    goto fail;
-
-  info_emitf("fw: xdp on %.*s (%s mode), layer 2 %s",
-             STR8_FMT(opts.ifname),
-             opts.xdp_generic ? "generic" : "native",
-             opts.cgroup_path.str != NULL ? "on" : "off");
-  journal_flush();
-
-  err = firewall_pin(fw);
-  if (err != FW_OK)
-    goto fail;
-
+  /* Rules first, attach second: a program attached to empty maps lets
+   * everything through until the rules land. */
   err = controller_init(&ctl, fw);
   if (err != FW_OK)
     goto fail;
@@ -151,9 +149,28 @@ i32 main(i32 argc, char** argv) {
   err = controller_load_rules(&ctl, rules);
   if (err != FW_OK)
     goto fail;
+  const f64 load_ms = ms_since(t_load);
 
-  info_emitf("fw: %u rules loaded in %.3f ms", ctl.s_rules, ms_since(t_load));
+  /* TODO (security): without -p the firewall fails open: every program detaches when fw exits
+   * or crashes. Decide whether pinning should be the default. */
+  err = firewall_attach(fw);
+  if (err != FW_OK)
+    goto fail;
+
+  err = firewall_pin(fw);
+  if (err != FW_OK)
+    goto fail;
+
+  info_emitf("fw: xdp on %.*s (%s mode), layer 2 %s, audit %s",
+             STR8_FMT(opts.ifname),
+             opts.xdp_generic ? "generic" : "native",
+             opts.cgroup_path.str != NULL ? "on" : "off",
+             audit_secs > 0 ? "on" : "off");
+  info_emitf("fw: %u rules loaded in %.3f ms", ctl.s_rules, load_ms);
   journal_flush();
+
+  struct timespec last_audit;
+  clock_gettime(CLOCK_MONOTONIC, &last_audit);
 
   signal(SIGINT,  on_signal);
   signal(SIGTERM, on_signal);
@@ -184,6 +201,25 @@ i32 main(i32 argc, char** argv) {
     if (want_dump) {
       want_dump = 0;
       controller_dump_counters(&ctl, stdout);
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (audit_secs > 0 && now.tv_sec - last_audit.tv_sec >= audit_secs) {
+      last_audit = now;
+
+      /* Policy lives in maps any CAP_BPF process can open by id: restore what
+       * was changed or detached from outside, and say so. */
+      u32 maps  = 0;
+      u32 links = 0;
+      const error8 aerr = controller_audit(&ctl, &maps);
+      const error8 verr = firewall_verify(fw, &links);
+
+      if (maps != 0 || links != 0)
+        warn_emitf("fw: tamper detected: %u policy maps and %u attachments repaired", maps, links);
+      if (aerr != FW_OK || verr != FW_OK)
+        error_emitf("fw: audit: %.*s", STR8_FMT(error_str(aerr != FW_OK ? aerr : verr)));
+      journal_flush();
     }
   }
 

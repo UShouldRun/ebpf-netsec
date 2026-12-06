@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 
 #include "controller_private.h"
 
@@ -63,6 +64,68 @@ static error8 __controller_put(Controller* ctl, const FwMap map, const void* key
   return FW_OK;
 }
 
+/* The maps that hold policy, and so the ones the audit watches. */
+static const FwMap fw_policy_maps[] = {
+  FW_MAP_CIDR, FW_MAP_CIDR6, FW_MAP_PORTS, FW_MAP_RATE_CFG,
+  FW_MAP_CG_CONNECT, FW_MAP_CG_GUARD, FW_MAP_CG_BIND,
+};
+#define FW_POLICY_MAPS (sizeof(fw_policy_maps) / sizeof(fw_policy_maps[0]))
+_Static_assert(FW_POLICY_MAPS <= FW_MAP_COUNT, "digest array too small");
+
+static u64 __fnv1a(u64 h, const u8* bytes, const u64 n) {
+  for (u64 i = 0; i < n; i++)
+    h = (h ^ bytes[i]) * 0x100000001B3ULL;
+  return h;
+}
+
+/* Order-independent digest of a map's entries: sum of a hash per (key, value). The load
+ * generation is zeroed first, since every apply changes it while the policy stays. */
+static error8 __controller_digest(Controller* ctl, const FwMap map, u64* digest) {
+  const i32 fd = firewall_map_fd(ctl->fw, map);
+  struct bpf_map_info info = {0};
+  u32 s_info = sizeof(info);
+  if (fd < 0 || bpf_map_get_info_by_fd(fd, &info, &s_info) != 0)
+    return FW_ERR_INVAL;
+
+  u8 key[32] = {0};
+  u8 next[32] = {0};
+  u8 value[64] = {0};
+  if (info.key_size > sizeof(key) || info.value_size > sizeof(value))
+    return FW_ERR_INVAL;
+
+  /* Where the generation sits: FwRule (and FwGuard, which starts with one) at 4,
+   * FwRateCfg at 20. */
+  const u32 gen_at = map == FW_MAP_RATE_CFG ? offsetof(FwRateCfg, gen) : offsetof(FwRule, gen);
+
+  u64 sum = 0;
+  u64 n = 0;
+  bool have = bpf_map_get_next_key(fd, NULL, key) == 0;
+  while (have) {
+    have = bpf_map_get_next_key(fd, key, next) == 0;
+
+    if (bpf_map_lookup_elem(fd, key, value) == 0) {
+      memset(value + gen_at, 0, sizeof(u32));
+      u64 h = __fnv1a(0xCBF29CE484222325ULL, key, info.key_size);
+      sum += __fnv1a(h, value, info.value_size);
+      n++;
+    }
+
+    memcpy(key, next, sizeof(key));
+  }
+
+  *digest = sum ^ (n * 0x9E3779B97F4A7C15ULL);
+  return FW_OK;
+}
+
+static error8 __controller_digest_all(Controller* ctl, u64 digests[]) {
+  for (u64 i = 0; i < FW_POLICY_MAPS; i++) {
+    const error8 err = __controller_digest(ctl, fw_policy_maps[i], &digests[i]);
+    if (err != FW_OK)
+      return err;
+  }
+  return FW_OK;
+}
+
 static const char* __controller_reason(const u8 reason) {
   switch (reason) {
     case FW_REASON_CIDR: return "cidr";
@@ -70,6 +133,8 @@ static const char* __controller_reason(const u8 reason) {
     case FW_REASON_RATE: return "rate";
     case FW_REASON_CONNECT: return "connect";
     case FW_REASON_BIND: return "bind";
+    case FW_REASON_RATE_GLOBAL: return "rate-global";
+    case FW_REASON_EVASIVE: return "evasive";
     default:             return "unknown";
   }
 }
@@ -84,17 +149,10 @@ error8 controller_init(Controller* ctl, Firewall* fw) {
   ctl->fw      = fw;
   ctl->running = true;
 
-  ctl->arena = arena_create(KB(64), 16);
-  if (ctl->arena == NULL)
-    return FW_ERR_NOMEM;
-
   ctl->events = ring_buffer__new(firewall_map_fd(fw, FW_MAP_EVENTS),
                                  __controller_on_event, ctl, NULL);
-  if (ctl->events == NULL) {
-    arena_destroy(ctl->arena);
-    ctl->arena = NULL;
+  if (ctl->events == NULL)
     return FW_ERR_RB_NEW;
-  }
 
   return FW_OK;
 }
@@ -102,8 +160,6 @@ error8 controller_init(Controller* ctl, Firewall* fw) {
 error8 controller_load_rules(Controller* ctl, const str8 path) {
   if (ctl == NULL || path.str == NULL)
     return FW_ERR_NULL;
-  if (ctl->arena == NULL)
-    return FW_ERR_INVAL;
 
   char filename[PATH_MAX];
   if (path.s_str == 0 || path.s_str >= sizeof(filename))
@@ -128,20 +184,8 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
   }
   rewind(file);
 
-  /* arena_alloc refuses a single allocation larger than the arena. */
-  const u64 s_need = (u64)s_file + 1;
-  if (arena_get_size(ctl->arena) < s_need) {
-    arena_destroy(ctl->arena);
-    ctl->arena = arena_create(s_need + KB(64), 16);
-    if (ctl->arena == NULL) {
-      fclose(file);
-      return FW_ERR_NOMEM;
-    }
-  } else {
-    arena_reset(ctl->arena);
-  }
-
-  u8* buf = arena_alloc(ctl->arena, s_need);
+  /* A new buffer: the old one stays in force (and audited) until this file validates. */
+  u8* buf = malloc((u64)s_file + 1);
   if (buf == NULL) {
     fclose(file);
     return FW_ERR_NOMEM;
@@ -156,44 +200,91 @@ error8 controller_load_rules(Controller* ctl, const str8 path) {
   ctl->dry_run = true;
   error8 err = __controller_parse_file(ctl, buf, s_read, &s_rules);
   ctl->dry_run = false;
-  if (err != FW_OK)
-    return err;
 
-  if (s_rules > firewall_map_max(ctl->fw, FW_MAP_COUNTERS))
-    return FW_ERR_RULE_TOO_MANY;
+  if (err == FW_OK && s_rules > firewall_map_max(ctl->fw, FW_MAP_COUNTERS))
+    err = FW_ERR_RULE_TOO_MANY;
 
   /* Rule ids are line positions: after a reload an id may name another rule. */
-  err = __controller_reset_counters(ctl, ctl->s_rules);
-  if (err != FW_OK)
+  if (err == FW_OK)
+    err = __controller_reset_counters(ctl, ctl->s_rules);
+
+  if (err != FW_OK) {
+    free(buf);
     return err;
+  }
+
+  free(ctl->rules);
+  ctl->rules       = buf;
+  ctl->s_rules_buf = s_read;
+  ctl->s_rules     = s_rules;
 
   /* Pass 2: write the new generation over the old one, then sweep the old. */
-  ctl->gen++;
-  err = __controller_parse_file(ctl, buf, s_read, &s_rules);
+  return __controller_apply(ctl);
+}
+
+error8 controller_audit(Controller* ctl, u32* repaired) {
+  if (ctl == NULL || repaired == NULL)
+    return FW_ERR_NULL;
+  if (ctl->rules == NULL)
+    return FW_OK; /* nothing loaded yet */
+
+  /* Read-only while nothing changed: compare each policy map with the digest
+   * taken right after the last apply. */
+  u64 now[FW_MAP_COUNT] = {0};
+  error8 err = __controller_digest_all(ctl, now);
   if (err != FW_OK)
     return err;
-  ctl->s_rules = s_rules;
 
-  const FwMap swept[] = { FW_MAP_CIDR, FW_MAP_PORTS, FW_MAP_CG_CONNECT, FW_MAP_CG_GUARD, FW_MAP_CG_BIND };
+  u32 changed = 0;
+  for (u64 i = 0; i < FW_POLICY_MAPS; i++)
+    changed += now[i] != ctl->digest[i];
+  if (changed == 0)
+    return FW_OK;
+
+  /* Something outside the controller wrote to the policy: re-apply it. The new
+   * generation overwrites changed entries, the sweep removes injected ones. */
+  ctl->audit = true;
+  err = __controller_apply(ctl);
+  ctl->audit = false;
+
+  *repaired += changed;
+  return err;
+}
+
+error8 __controller_apply(Controller* ctl) {
+  ctl->gen++;
+
+  u32 s_rules = 0;
+  error8 err = __controller_parse_file(ctl, ctl->rules, ctl->s_rules_buf, &s_rules);
+  if (err != FW_OK)
+    return err;
+
+  const FwMap swept[] = { FW_MAP_CIDR, FW_MAP_CIDR6, FW_MAP_PORTS, FW_MAP_CG_CONNECT, FW_MAP_CG_GUARD, FW_MAP_CG_BIND };
   for (u64 i = 0; i < sizeof(swept) / sizeof(swept[0]); i++) {
     err = __controller_sweep(ctl, swept[i]);
     if (err != FW_OK)
       return err;
   }
 
-  /* No `rate` line in this load: disable the limiter (rate 0 = off). */
+  /* A rate slot this load did not write: disable it (rate 0 = off). */
   const i32 fd_rate = firewall_map_fd(ctl->fw, FW_MAP_RATE_CFG);
-  const u32 zero = 0;
-  FwRateCfg cfg = {0};
-  if (fd_rate < 0 || bpf_map_lookup_elem(fd_rate, &zero, &cfg) != 0)
-    return FW_ERR_MAP_LOOKUP;
-  if (cfg.gen != ctl->gen) {
+  if (fd_rate < 0)
+    return FW_ERR_INVAL;
+
+  for (u32 slot = 0; slot < FW_RATE_SLOTS; slot++) {
+    FwRateCfg cfg = {0};
+    if (bpf_map_lookup_elem(fd_rate, &slot, &cfg) != 0)
+      return FW_ERR_MAP_LOOKUP;
+    if (cfg.gen == ctl->gen)
+      continue;
+
     const FwRateCfg off = { .gen = ctl->gen };
-    if (bpf_map_update_elem(fd_rate, &zero, &off, BPF_ANY) != 0)
+    if (bpf_map_update_elem(fd_rate, &slot, &off, BPF_ANY) != 0)
       return FW_ERR_MAP_UPDATE;
   }
 
-  return FW_OK;
+  /* What the policy looks like now: the audit compares against it. */
+  return __controller_digest_all(ctl, ctl->digest);
 }
 
 error8 __controller_parse_file(Controller* ctl, const u8* buf, const u64 s_read, u32* s_rules) {
@@ -277,6 +368,12 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
   if (err != FW_OK)
     return err;
 
+  FwCounter evasive = {0};
+  if (maps_counter_sum(firewall_map_fd(ctl->fw, FW_MAP_STATS), FW_STAT_EVASIVE, &evasive) == FW_OK &&
+      evasive.packets != 0)
+    fprintf(file, "evasive: %" PRIu64 " IPv6 packets dropped (extension chain too long)\n",
+            evasive.packets);
+
   fprintf(file, "drop log: %" PRIu64 " events lost (ring buffer full)\n",
           lost.packets);
   fflush(file);
@@ -307,10 +404,8 @@ void controller_free(Controller* ctl) {
     ctl->events = NULL;
   }
 
-  if (ctl->arena != NULL) {
-    arena_destroy(ctl->arena);
-    ctl->arena = NULL;
-  }
+  free(ctl->rules);
+  ctl->rules = NULL;
 
   ctl->fw      = NULL;
   ctl->s_rules = 0;
@@ -320,7 +415,7 @@ void controller_free(Controller* ctl) {
 // ================# PRIVATE #================
 
 error8 __controller_parse_line(Controller* ctl, const str8 line, const u32 rule_id) {
-  /* Tokens point into the arena buffer that holds the file, so no copies.
+  /* Tokens point into the buffer that holds the file, so no copies.
    * A fixed array avoids the vendored vector's init/append semantics: there
    * s_vector is the capacity (pre-filled), not the number of appended items. */
   enum { MAX_ARGS = 8 };
@@ -355,7 +450,7 @@ error8 __controller_parse_line(Controller* ctl, const str8 line, const u32 rule_
     return __controller_rule_cidr(ctl, &args, rule_id);
   if (__str8_eq(kind, "port"))
     return __controller_rule_port(ctl, &args, rule_id);
-  if (__str8_eq(kind, "rate"))
+  if (__str8_eq(kind, "rate") || __str8_eq(kind, "rate-global"))
     return __controller_rule_rate(ctl, &args, rule_id);
   if (__str8_eq(kind, "connect"))
     return __controller_rule_connect(ctl, &args, rule_id);
@@ -369,14 +464,20 @@ error8 __controller_rule_cidr(Controller* ctl, const vector(str8)* args, const u
   if (args->s_vector != 2)
     return FW_ERR_RULE_SYNTAX;
 
+  const str8 net = vector_get(str8, args, 1);
+
+  if (memchr(net.str, ':', net.s_str) != NULL) {
+    FwCidr6Key key = {0};
+    const error8 err = maps_cidr6_parse(net, &key);
+    if (err != FW_OK || ctl->dry_run)
+      return err;
+    return __controller_put(ctl, FW_MAP_CIDR6, &key, rule_id);
+  }
+
   FwCidrKey key = {0};
-  error8 err = maps_cidr_parse(vector_get(str8, args, 1), &key);
-  if (err != FW_OK)
+  const error8 err = maps_cidr_parse(net, &key);
+  if (err != FW_OK || ctl->dry_run)
     return err;
-
-  if (ctl->dry_run)
-    return FW_OK;
-
   return __controller_put(ctl, FW_MAP_CIDR, &key, rule_id);
 }
 
@@ -417,7 +518,7 @@ error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u
   if (fd < 0)
     return FW_ERR_INVAL;
 
-  const u32 zero = 0;
+  const u32 slot = __str8_eq(vector_get(str8, args, 0), "rate-global") ? FW_RATE_GLOBAL : FW_RATE_SOURCE;
   const FwRateCfg cfg = {
     .rate    = rate,
     .burst   = burst,
@@ -425,14 +526,14 @@ error8 __controller_rule_rate(Controller* ctl, const vector(str8)* args, const u
     .gen     = ctl->gen,
   };
 
-  if (bpf_map_update_elem(fd, &zero, &cfg, BPF_ANY) != 0)
+  if (bpf_map_update_elem(fd, &slot, &cfg, BPF_ANY) != 0)
     return FW_ERR_MAP_UPDATE;
 
   return FW_OK;
 }
 
 error8 __controller_rule_connect(Controller* ctl, const vector(str8)* args, const u32 rule_id) {
-  /* connect <cgroup-path> <a.b.c.d/len> [<tcp|udp> <port>] */
+  /* connect <cgroup-path> <cidr, IPv4 or IPv6> [<tcp|udp> <port>] */
   if (args->s_vector != 3 && args->s_vector != 5)
     return FW_ERR_RULE_SYNTAX;
 
@@ -442,33 +543,29 @@ error8 __controller_rule_connect(Controller* ctl, const vector(str8)* args, cons
 
   u64 cgroup_id = 0;
   error8 err = __controller_cgroup_id(vector_get(str8, args, 1), &cgroup_id);
+  if (err == FW_ERR_NOT_FOUND && ctl->audit)
+    return FW_OK; /* the container went away since the load: its entries get swept */
   if (err != FW_OK)
     return err;
 
-  FwCidrKey net = {0};
-  err = maps_cidr_parse(vector_get(str8, args, 2), &net);
+  FwDstKey dst = {0};
+  err = maps_dst_parse(vector_get(str8, args, 2), &dst);
   if (err != FW_OK)
     return err;
 
-  FwPortKey port = {0}; /* no port: proto = port = 0, the whole network */
-  if (args->s_vector == 5) {
+  if (args->s_vector == 5) { /* no port: proto = port = 0, the whole network */
+    FwPortKey port = {0};
     err = __controller_port_key(args, 3, &port);
     if (err != FW_OK)
       return err;
+    dst.port  = port.port;
+    dst.proto = port.proto;
   }
 
   if (ctl->dry_run)
     return FW_OK;
 
-  const FwDstKey dst = {
-    .prefixlen = FW_DST_FIXED_BITS + net.prefixlen,
-    .port      = port.port,
-    .proto     = port.proto,
-    .pad       = 0,
-    .addr      = net.addr,
-  };
-
-  FwCgroupKey key = {0}; /* zeroes pad: hash keys compare byte-for-byte */
+  FwCgroupKey key = {0}; /* hash keys compare byte-for-byte */
   key.cgroup_id = cgroup_id;
   key.dst       = dst;
 
@@ -508,7 +605,7 @@ error8 __controller_sweep(Controller* ctl, const FwMap map) {
   if (fd < 0)
     return FW_ERR_INVAL;
 
-  /* Big enough for any rule-map key (FwCgroupKey, 24 bytes, is the largest). */
+  /* Big enough for any rule-map key (FwCgroupKey, 32 bytes, is the largest). */
   u8 key[32] = {0};
   u8 next[32] = {0};
   _Static_assert(sizeof(FwCgroupKey) <= sizeof(key), "sweep key buffer too small");
@@ -582,27 +679,31 @@ i32 __controller_on_event(void* ctx, void* data, u64 s_data) {
   const FwEvent* event = data;
   (void)ctx;
 
-  char saddr[INET_ADDRSTRLEN];
-  char daddr[INET_ADDRSTRLEN];
+  const i32 af = event->family == FW_FAMILY_IPV6 ? AF_INET6 : AF_INET;
+  char saddr[INET6_ADDRSTRLEN];
+  char daddr[INET6_ADDRSTRLEN];
 
-  const struct in_addr src = { .s_addr = event->saddr };
-  const struct in_addr dst = { .s_addr = event->daddr };
-
-  if (inet_ntop(AF_INET, &src, saddr, sizeof(saddr)) == NULL)
+  if (inet_ntop(af, event->saddr, saddr, sizeof(saddr)) == NULL)
     saddr[0] = '\0';
-  if (inet_ntop(AF_INET, &dst, daddr, sizeof(daddr)) == NULL)
+  if (inet_ntop(af, event->daddr, daddr, sizeof(daddr)) == NULL)
     daddr[0] = '\0';
 
+  char rule[16];
+  if (event->rule_id == FW_RULE_NONE)
+    snprintf(rule, sizeof(rule), "-");
+  else
+    snprintf(rule, sizeof(rule), "%u", event->rule_id);
+
   if (event->cgroup_id != 0) /* layer 2: a socket call was denied, no packet exists */
-    info_emitf("deny rule=%u reason=%s cgroup=%" PRIu64 " -> %s:%u proto=%u",
-               event->rule_id,
+    info_emitf("deny rule=%s reason=%s cgroup=%" PRIu64 " -> %s:%u proto=%u",
+               rule,
                __controller_reason(event->reason),
                event->cgroup_id,
-               event->daddr != 0 ? daddr : "*", event->dport,
+               daddr, event->dport,
                event->proto);
   else
-    info_emitf("drop rule=%u reason=%s %s:%u -> %s:%u proto=%u",
-               event->rule_id,
+    info_emitf("drop rule=%s reason=%s %s:%u -> %s:%u proto=%u",
+               rule,
                __controller_reason(event->reason),
                saddr, event->sport,
                daddr, event->dport,
