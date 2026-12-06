@@ -351,7 +351,29 @@ Found by code review after the test suites passed; the exploits of
 | 5 | Fails open: every program detaches when `fw` exits or crashes | fixed: links always pinned, taken over on restart (exploit 8); a deliberate stop still removes them |
 | 6 | Map tamper by a root-uid process with `CAP_BPF` through the pinned maps | fixed: maps not pinned. Left: that process can still detach a program through its link pin, which the audit repairs within 1 s |
 | 7 | The self-audit read every policy entry each second: 18% of a core at 100k rules | fixed: at most 4096 entries per period, 0.84% at 100k rules (`results/audit-v108/`); a full check of 100k rules now takes 25 s |
-| 8 | Adding one rule reloads the whole file: 0.6 s at 100k rules | open: an incremental update |
+| 8 | Adding one rule reloads the whole file: 0.6 s at 100k rules | open: future work (incremental reload) |
+| 9 | A root-uid process with `CAP_BPF` detaches a program through its pinned link | deployment requirement below; repaired within 1 s by the audit |
+
+### Deployment requirements
+
+The remaining tamper route (a root-uid process with `CAP_BPF` detaching a
+program through its pinned link) is closed by deployment, not code:
+
+- run `fw` as a dedicated non-root user with `CAP_BPF` + `CAP_NET_ADMIN` as
+  ambient capabilities, and give it a pin directory it owns, e.g.
+  `sudo install -d -o fw -m 0700 /sys/fs/bpf/fw` then `-p /sys/fs/bpf/fw/<ifname>`;
+- give workloads neither `CAP_BPF` nor `CAP_SYS_ADMIN`, nor `CAP_NET_RAW`.
+
+### Future work
+
+- A BPF LSM program on `bpf()` that lets only `fw` and named tools use it
+  (needs the `bpf` LSM at boot and `CAP_PERFMON`: loses least privilege).
+- XDP attached through netlink instead of a pinned link: detach would need
+  `CAP_NET_ADMIN`. Not possible for the cgroup layer, where a restarted `fw`
+  could not remove a dead run's programs.
+- A `cgroup/sock_create` program refusing raw sockets to workloads.
+- Incremental reloads, so adding a rule costs the change, not the policy.
+- Re-resolving cgroup ids when containers restart.
 
 ## More on eBPF
 

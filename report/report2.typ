@@ -838,12 +838,14 @@ residue, each with an exploit that shows it before and after.
 
 == Countermeasures
 
-- *Detaching through a pinned link.* Run the controller under a
-  dedicated non-root user (the audit shows it works) that owns the pin
-  directory, so other root-uid processes without `CAP_DAC_OVERRIDE`
-  cannot open the links. A BPF LSM program guarding `bpf()` would
-  close the gap for any user @kernel-bpf-lsm, but loading one needs
-  `CAP_PERFMON` and more, which least privilege rules out here.
+- *Detaching through a pinned link (deployment requirement).* Run the
+  controller under a dedicated non-root user with `CAP_BPF` and
+  `CAP_NET_ADMIN` as ambient capabilities (the audit shows it works),
+  owning a pin directory created for it under `/sys/fs/bpf`, so other
+  root-uid processes without `CAP_DAC_OVERRIDE` cannot open the links.
+  Workloads must hold neither `CAP_BPF` nor `CAP_SYS_ADMIN`, nor
+  `CAP_NET_RAW` (§7.1). The attacker this leaves is one that already
+  holds more than the firewall.
 - *Detecting tamper.* Implemented: the self-audit restores and logs
   any change to a map or an attachment. An attacker who knows the
   period can still act inside it; detection bounds the exposure, it
@@ -853,6 +855,33 @@ residue, each with an exploit that shows it before and after.
   no part of this firewall needs it. BPF tokens @lwn-bpf-token are the
   emerging way to delegate exactly the rights a program needs to a
   container.
+
+== Future work
+
+- *A BPF LSM guard.* A program on the `bpf()` syscall hook could let
+  only the controller and named tool cgroups use `bpf()` at all,
+  whatever capabilities other processes hold @kernel-bpf-lsm. It would
+  close the link detach for any attacker short of full root, at two
+  costs: the `bpf` LSM must be enabled at boot (it is not on stock
+  Ubuntu 24.04), and loading LSM programs needs `CAP_PERFMON` and more,
+  so the firewall would lose its least-privilege result.
+- *Attaching without links.* XDP attached through netlink survives the
+  controller as a pinned link does, has no file to open, and detaching
+  it needs `CAP_NET_ADMIN`. The same does not work for layer 2: a cgroup
+  program attached without a link can be detached only with its program
+  fd, which an attacker with `CAP_BPF` cannot get, but neither can a
+  restarted controller, which would then stack its programs on the dead
+  run's for good. Fail-closed and tamper-proof pull against each other
+  here; a hybrid (netlink for XDP, pinned links for cgroups) would close
+  the gap for layer 1 only.
+- *Raw sockets.* A `cgroup/sock_create` program could refuse `SOCK_RAW`
+  to the firewalled cgroups, instead of relying on the runtime to drop
+  `CAP_NET_RAW`.
+- *Incremental updates.* Diffing a reloaded file against the loaded
+  one, and adjusting the digests by the difference, would make adding a
+  rule cost the size of the change, not of the policy (§5.2).
+- *Workload identity.* Resolving rule paths to cgroup ids again when
+  containers restart, instead of on reload.
 
 #pagebreak()
 
