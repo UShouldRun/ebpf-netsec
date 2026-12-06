@@ -24,13 +24,17 @@ static error8 __firewall_pin_path(const Firewall* fw, const char* name, char* pa
   return FW_OK;
 }
 
-/* A path that already exists holds a previous run's object, not this run's: pinning over it
- * silently would leave tools (and an attacker) looking at maps the firewall no longer uses. */
+/* A path that already exists holds an object this run did not take over: pinning over it
+ * silently would leave tools (and an attacker) looking at an object the firewall no longer uses. */
 static void __firewall_pin_error(const char* path, const i32 ret) {
   if (ret == -EEXIST)
-    error_emitf("fw: pin %s: already pinned by a previous run (remove the pin directory)", path);
+    error_emitf("fw: pin %s: already pinned by something else (remove it)", path);
   else
     error_emitf("fw: pin %s: %s", path, strerror(-ret));
+}
+
+static bool __firewall_pinning(const Firewall* fw) {
+  return fw->pin_fd >= 0;
 }
 
 /* Per hook: its program, attach type and pin name. */
@@ -78,6 +82,7 @@ error8 firewall_open(Firewall** fw, const FirewallOpts* opts) {
 
   f->ifindex   = 0;
   f->cgroup_fd = -1;
+  f->pin_fd    = -1;
   f->opts      = *opts;
 
   error8 err = __firewall_resize(f);
@@ -109,7 +114,12 @@ error8 firewall_attach(Firewall* fw) {
   if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
 
-  error8 err = __firewall_attach_xdp(fw);
+  /* Before attaching: the pin directory says whether a previous fw is still enforcing. */
+  error8 err = __firewall_pin_open(fw);
+  if (err != FW_OK)
+    return err;
+
+  err = __firewall_attach_xdp(fw);
   if (err != FW_OK)
     return err;
 
@@ -138,6 +148,14 @@ error8 firewall_verify(Firewall* fw, u32* repaired) {
     error8 err = __firewall_attach_xdp(fw);
     if (err != FW_OK)
       return err;
+
+    /* The detached link is defunct; the fresh one takes its pin. */
+    if (fw->persist && fw->xdp != NULL && bpf_link__pin_path(fw->xdp) == NULL) {
+      err = __firewall_pin_link(fw, fw->xdp, "link_xdp");
+      if (err != FW_OK)
+        return err;
+    }
+
     (*repaired)++;
   }
 
@@ -166,6 +184,13 @@ error8 firewall_verify(Firewall* fw, u32* repaired) {
     error8 err = __firewall_attach_hook(fw, hook);
     if (err != FW_OK)
       return err;
+
+    if (fw->persist && bpf_link__pin_path(fw->cg[hook]) == NULL) {
+      err = __firewall_pin_link(fw, fw->cg[hook], fw_cg_hooks[hook].pin);
+      if (err != FW_OK)
+        return err;
+    }
+
     (*repaired)++;
   }
 
@@ -176,61 +201,57 @@ error8 firewall_pin(Firewall* fw) {
   if (fw == NULL || fw->skel == NULL)
     return FW_ERR_NULL;
 
-  if (fw->opts.pin_dir.str == NULL || fw->opts.pin_dir.s_str == 0)
-    return FW_OK; /* pinning not requested */
+  if (!__firewall_pinning(fw))
+    return FW_OK; /* not requested, or not possible here (warned at attach) */
 
-  char dir[PATH_MAX];
-  error8 err = __firewall_cstr(fw->opts.pin_dir, dir, sizeof(dir));
-  if (err != FW_OK)
-    return FW_ERR_PIN;
-
-  /* 0700: only root reaches the pinned maps by path (the tamper surface of M5). */
-  if (mkdir(dir, 0700) != 0 && errno != EEXIST)
-    return __firewall_errno(-errno, FW_ERR_PIN);
-
-  for (u32 m = 0; m < FW_MAP_COUNT; m++) {
-    struct bpf_map* map = __firewall_map(fw, (FwMap)m);
-    if (map == NULL)
-      continue;
-    err = __firewall_pin_map(fw, map);
+  /* Links only: a pinned map would be writable by any CAP_BPF process that can open
+   * the file (see firewall.h). Links taken over are pinned already. Generic (SKB) mode is
+   * attached without a bpf_link: netlink keeps it attached after exit by itself. */
+  if (fw->xdp != NULL && bpf_link__pin_path(fw->xdp) == NULL) {
+    const error8 err = __firewall_pin_link(fw, fw->xdp, "link_xdp");
     if (err != FW_OK)
       return err;
   }
 
-  /* A pinned link keeps the program attached after the controller exits.
-   * Generic (SKB) mode is attached without a bpf_link, so it cannot be pinned. */
-  struct { struct bpf_link* link; const char* name; } links[1 + FW_CG_HOOKS] = {
-    { fw->xdp, "link_xdp" },
-  };
-  for (u32 hook = 0; hook < FW_CG_HOOKS; hook++)
-    links[1 + hook] = (typeof(links[0])){ fw->cg[hook], fw_cg_hooks[hook].pin };
-
-  for (u64 i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
-    if (links[i].link == NULL)
+  for (u32 hook = 0; hook < FW_CG_HOOKS; hook++) {
+    if (fw->cg[hook] == NULL || bpf_link__pin_path(fw->cg[hook]) != NULL)
       continue;
 
-    char path[PATH_MAX];
-    err = __firewall_pin_path(fw, links[i].name, path, sizeof(path));
+    const error8 err = __firewall_pin_link(fw, fw->cg[hook], fw_cg_hooks[hook].pin);
     if (err != FW_OK)
       return err;
-
-    const i32 ret = bpf_link__pin(links[i].link, path);
-    if (ret != 0) {
-      __firewall_pin_error(path, ret);
-      return __firewall_errno(ret, FW_ERR_PIN);
-    }
-
-    debug_info_emitf("fw: pinned %s", path);
   }
+
+  fw->persist = true;
 
   return FW_OK;
+}
+
+void firewall_stop(Firewall* fw) {
+  if (fw == NULL)
+    return;
+
+  /* Unpinned, the links detach when firewall_close drops the last reference. */
+  if (fw->xdp != NULL && bpf_link__pin_path(fw->xdp) != NULL)
+    bpf_link__unpin(fw->xdp);
+
+  for (u32 hook = 0; hook < FW_CG_HOOKS; hook++)
+    if (fw->cg[hook] != NULL && bpf_link__pin_path(fw->cg[hook]) != NULL)
+      bpf_link__unpin(fw->cg[hook]);
+
+  fw->persist = false;
 }
 
 void firewall_close(Firewall* fw) {
   if (fw == NULL)
     return;
 
-  __firewall_detach_xdp(fw);
+  /* A pinned link outlives its fd; a generic-mode program outlives the process unless
+   * detached, so it is left only when the firewall is meant to persist. */
+  if (fw->persist && fw->xdp_direct)
+    fw->xdp_direct = false;
+  else
+    __firewall_detach_xdp(fw);
 
   for (u32 hook = 0; hook < FW_CG_HOOKS; hook++)
     if (fw->cg[hook] != NULL)
@@ -238,6 +259,9 @@ void firewall_close(Firewall* fw) {
 
   if (fw->cgroup_fd >= 0)
     close(fw->cgroup_fd);
+
+  if (fw->pin_fd >= 0)
+    close(fw->pin_fd); /* releases the lock */
 
   if (fw->skel != NULL)
     fw_bpf__destroy(fw->skel);
@@ -275,6 +299,10 @@ i32 firewall_map_fd(const Firewall* fw, const FwMap map) {
 u32 firewall_map_max(const Firewall* fw, const FwMap map) {
   struct bpf_map* m = __firewall_map(fw, map);
   return m == NULL ? 0 : bpf_map__max_entries(m);
+}
+
+bool firewall_pinned(const Firewall* fw) {
+  return fw != NULL && fw->persist;
 }
 
 bool firewall_layer2(const Firewall* fw) {
@@ -357,6 +385,15 @@ error8 __firewall_attach_xdp(Firewall* fw) {
     return FW_OK;
   }
 
+  error8 taken = FW_OK;
+  fw->xdp = __firewall_takeover(fw, "link_xdp", fw->skel->progs.fw_xdp,
+                                BPF_LINK_TYPE_XDP, (u64)fw->ifindex, 0, &taken);
+  if (taken != FW_OK)
+    return taken;
+
+  if (fw->xdp != NULL)
+    return FW_OK; /* the pinned link runs our program now, in the mode it was attached */
+
   fw->xdp = bpf_program__attach_xdp(fw->skel->progs.fw_xdp, fw->ifindex);
   const i64 err = libbpf_get_error(fw->xdp);
   if (err != 0) {
@@ -390,7 +427,19 @@ void __firewall_detach_xdp(Firewall* fw) {
 
 error8 __firewall_attach_hook(Firewall* fw, const u32 hook) {
   struct bpf_program* prog = __firewall_hook_prog(fw, hook);
-  struct bpf_link* link = bpf_program__attach_cgroup(prog, fw->cgroup_fd);
+
+  error8 taken = FW_OK;
+  struct bpf_link* link = __firewall_takeover(fw, fw_cg_hooks[hook].pin, prog, BPF_LINK_TYPE_CGROUP,
+                                              fw->cgroup_id, fw_cg_hooks[hook].type, &taken);
+  if (taken != FW_OK)
+    return taken;
+
+  if (link != NULL) {
+    fw->cg[hook] = link;
+    return FW_OK;
+  }
+
+  link = bpf_program__attach_cgroup(prog, fw->cgroup_fd);
   const i64 err = libbpf_get_error(link);
   if (err != 0) {
     error_emitf("fw: attach %s: %s", bpf_program__name(prog), strerror((i32)-err));
@@ -421,6 +470,13 @@ error8 __firewall_attach_cg(Firewall* fw) {
 
   fw->cgroup_fd = fd;
 
+  /* The cgroup's id is its inode: what a pinned cgroup link reports as its target. */
+  struct stat st;
+  if (fstat(fd, &st) != 0)
+    return __firewall_errno(-errno, FW_ERR_CGROUP_OPEN);
+
+  fw->cgroup_id = (u64)st.st_ino;
+
   /* On failure the links attached so far stay in fw; firewall_close detaches them. */
   for (u32 hook = 0; hook < FW_CG_HOOKS; hook++) {
     error8 err = __firewall_attach_hook(fw, hook);
@@ -442,16 +498,67 @@ u32 __firewall_prog_id(struct bpf_program* prog) {
   return info.id;
 }
 
-error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
-  if (fw == NULL || map == NULL)
-    return FW_ERR_NULL;
+error8 __firewall_pin_open(Firewall* fw) {
+  if (fw->opts.pin_dir.str == NULL || fw->opts.pin_dir.s_str == 0)
+    return FW_OK; /* not requested: this run fails open */
 
+  char dir[PATH_MAX];
+  if (__firewall_cstr(fw->opts.pin_dir, dir, sizeof(dir)) != FW_OK)
+    return FW_ERR_PIN;
+
+  /* 0700 at both levels: only the owner reaches the pinned links by path. */
+  char* slash = strrchr(dir, '/');
+  if (slash != NULL && slash != dir) {
+    *slash = '\0';
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+      warn_emitf("fw: mkdir %s: %s", dir, strerror(errno));
+    *slash = '/';
+  }
+
+  if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+    warn_emitf("fw: cannot pin in %s (%s): the firewall will detach if fw exits or crashes",
+               dir, strerror(errno));
+    return FW_OK;
+  }
+
+  const i32 fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    warn_emitf("fw: cannot open %s (%s): the firewall will detach if fw exits or crashes",
+               dir, strerror(errno));
+    return FW_OK;
+  }
+
+  /* Two controllers on one directory would take each other's links over, back and forth. */
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    error_emitf("fw: %s is in use: another fw runs on this interface", dir);
+    close(fd);
+    return FW_ERR_PIN;
+  }
+
+  fw->pin_fd = fd;
+
+  /* Builds before v1.0.8 pinned the maps here: those pins keep the old maps alive and
+   * writable by path, so they go. */
+  for (u32 m = 0; m < FW_MAP_COUNT; m++) {
+    struct bpf_map* map = __firewall_map(fw, (FwMap)m);
+    if (map == NULL)
+      continue;
+
+    char path[PATH_MAX];
+    if (__firewall_pin_path(fw, bpf_map__name(map), path, sizeof(path)) == FW_OK)
+      unlink(path);
+  }
+
+  return FW_OK;
+}
+
+error8 __firewall_pin_link(const Firewall* fw, struct bpf_link* link, const char* name) {
   char path[PATH_MAX];
-  error8 err = __firewall_pin_path(fw, bpf_map__name(map), path, sizeof(path));
+  const error8 err = __firewall_pin_path(fw, name, path, sizeof(path));
   if (err != FW_OK)
     return err;
 
-  const i32 ret = bpf_map__pin(map, path);
+  const i32 ret = bpf_link__pin(link, path);
   if (ret != 0) {
     __firewall_pin_error(path, ret);
     return __firewall_errno(ret, FW_ERR_PIN);
@@ -460,6 +567,62 @@ error8 __firewall_pin_map(const Firewall* fw, struct bpf_map* map) {
   debug_info_emitf("fw: pinned %s", path);
 
   return FW_OK;
+}
+
+struct bpf_link* __firewall_takeover(Firewall* fw, const char* name, struct bpf_program* prog,
+                                     const u32 type, const u64 target, const u32 attach_type, error8* err) {
+  *err = FW_OK;
+  if (!__firewall_pinning(fw))
+    return NULL;
+
+  char path[PATH_MAX];
+  if (__firewall_pin_path(fw, name, path, sizeof(path)) != FW_OK || access(path, F_OK) != 0)
+    return NULL; /* nothing pinned: attach fresh */
+
+  struct bpf_link* link = bpf_link__open(path);
+  const i64 open_err = libbpf_get_error(link);
+  if (open_err != 0) {
+    error_emitf("fw: open pinned link %s: %s", path, strerror((i32)-open_err));
+    *err = __firewall_errno((i32)open_err, FW_ERR_PIN);
+    return NULL;
+  }
+
+  struct bpf_link_info info = {0};
+  u32 s_info = sizeof(info);
+  if (bpf_link_get_info_by_fd(bpf_link__fd(link), &info, &s_info) != 0 || info.type != type) {
+    error_emitf("fw: %s is not a link of this kind: remove it", path);
+    bpf_link__destroy(link);
+    *err = FW_ERR_PIN;
+    return NULL;
+  }
+
+  const u64 bound = type == BPF_LINK_TYPE_XDP ? (u64)info.xdp.ifindex : info.cgroup.cgroup_id;
+
+  /* Detached from outside while no fw ran: its target is gone. Replace it. */
+  if (bound == 0) {
+    bpf_link__unpin(link);
+    bpf_link__destroy(link);
+    return NULL;
+  }
+
+  if (bound != target || (type == BPF_LINK_TYPE_CGROUP && info.cgroup.attach_type != attach_type)) {
+    error_emitf("fw: %s holds another interface's or cgroup's firewall: use another pin directory", path);
+    bpf_link__destroy(link);
+    *err = FW_ERR_PIN;
+    return NULL;
+  }
+
+  const i32 ret = bpf_link__update_program(link, prog);
+  if (ret != 0) {
+    error_emitf("fw: take over %s: %s", path, strerror(-ret));
+    bpf_link__destroy(link);
+    *err = __firewall_errno(ret, FW_ERR_PIN);
+    return NULL;
+  }
+
+  info_emitf("fw: took over %s: this run's program replaced the previous one in place", path);
+
+  return link;
 }
 
 error8 __firewall_errno(const i32 err, const error8 fallback) {

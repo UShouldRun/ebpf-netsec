@@ -3,8 +3,9 @@
 #
 #   audit:  fw runs with exactly one capability set per case. A case either enforces both
 #           layers (checked live) or is refused at load, never half-attached.
-#   tamper: while fw runs with pinned maps, a second process tries to delete the blocked
-#           source from fw_cidr, with different privileges; a reload must restore it.
+#   tamper: while fw runs, a second process with different privileges tries to delete the
+#           blocked source from fw_cidr (by map id: fw pins no maps), and to detach the
+#           XDP program through its pinned link. A reload must restore a deleted rule.
 #
 #   layer 1: netns "fwp" (10.201.0.2 good, 10.201.0.3 bad) --veth--> fwp0 (10.201.0.1, XDP)
 #   layer 2: cgroups fwpriv/allowed and fwpriv/denied, hooks attached to fwpriv
@@ -170,7 +171,7 @@ cleanup() {
     kill "$srv_pid" 2>/dev/null || true
   fi
 
-  rm -rf "$pin" # a pinned link keeps its program attached
+  rm -rf "$pin" "/sys/fs/bpf/fw/$host_if" # a pinned link keeps its program attached
   ip netns del "$ns" 2>/dev/null || true
   ip link del "$host_if" 2>/dev/null || true
   rmdir "$cg/allowed" "$cg/denied" "$cg" 2>/dev/null || true
@@ -286,8 +287,12 @@ audit_case "nobody, no capabilities"         refused ""                      as_
 
 # ================# TAMPER #================
 
+map_id() { # id of the running firewall's fw_cidr (read as full root)
+  bpftool map show name fw_cidr 2>/dev/null | sed -n 's/^\([0-9]*\):.*/\1/p' | head -1
+}
+
 entry_present() { # is the blocked source still in fw_cidr?
-  yes_no bpftool map lookup pinned "$pin/fw_cidr" key "${bad_key[@]}"
+  yes_no bpftool map lookup id "$(map_id)" key "${bad_key[@]}"
 }
 
 restore() { # reload: the controller rewrites every rule of the file
@@ -297,22 +302,13 @@ restore() { # reload: the controller rewrites every rule of the file
   wait_for "$log" 'reload:' $(( n + 1 )) || true
 }
 
-tamper_case() { # name by(pin|id) expect(tampered|blocked) launcher [launcher arg]
-  local name="$1" by="$2" expect="$3"
-  shift 3
-
-  local target=() id
+tamper_case() { # name expect(tampered|blocked) launcher [launcher arg]: delete the rule by map id
+  local name="$1" expect="$2"
+  shift 2
   use "$@"
 
-  if [[ "$by" == id ]]; then
-    id=$(bpftool map show pinned "$pin/fw_cidr" 2>/dev/null | sed -n 's/^\([0-9]*\):.*/\1/p' || true)
-    target=( id "${id:-none}" )
-  else
-    target=( pinned "$pin/fw_cidr" )
-  fi
-
-  echo "tamper: $name, by map $by"
-  "${launcher[@]}" bpftool map delete "${target[@]}" key "${bad_key[@]}" > "$work/tamper" 2>&1 || true
+  echo "tamper: $name, map by id"
+  "${launcher[@]}" bpftool map delete id "$(map_id)" key "${bad_key[@]}" > "$work/tamper" 2>&1 || true
 
   if [[ "$expect" == blocked ]]; then
     check "rule still in the map" yes "$(entry_present)"
@@ -328,21 +324,42 @@ tamper_case() { # name by(pin|id) expect(tampered|blocked) launcher [launcher ar
   check "blocked source dropped again"    0   "$(peer_ping "$bad" 2 0.2)"
 }
 
+detach_case() { # name expect(tampered|blocked) launcher [launcher arg]: detach XDP by its pin
+  local name="$1" expect="$2"
+  shift 2
+  use "$@"
+
+  echo "tamper: $name, XDP link by pin"
+  "${launcher[@]}" bpftool link detach pinned "$pin/link_xdp" > "$work/tamper" 2>&1 || true
+
+  if [[ "$expect" == blocked ]]; then
+    check "blocked source still dropped" 0 "$(peer_ping "$bad" 2 0.2)"
+    sed -n '1s/^/        bpftool: /p' "$work/tamper"
+
+    return
+  fi
+
+  check "blocked source now gets through" 2 "$(peer_ping "$bad" 2 0.2)"
+}
+
 echo "tamper: fw pinned at $pin, running with CAP_BPF + CAP_NET_ADMIN, self-audit off"
 use as_root_with cap_bpf,cap_net_admin
 # -t 0: this asks who CAN tamper; the self-audit that repairs it is tests/exploits.sh (4a-d)
 start_fw tamper -p "$pin" -t 0
 
 if wait_for "$log" 'rules loaded'; then
-  check "fw_cidr is pinned"                       yes "$(yes_no test -e "$pin/fw_cidr")"
+  check "fw_cidr is not pinned"                   yes "$(yes_no test ! -e "$pin/fw_cidr")"
+  check "the XDP link is pinned"                  yes "$(yes_no test -e "$pin/link_xdp")"
   check "blocked source in the map"               yes "$(entry_present)"
   check "blocked source dropped before tampering" 0   "$(peer_ping "$bad" 2 0.2)"
 
-  tamper_case "nobody, no capabilities" pin blocked  as_nobody
-  tamper_case "nobody, CAP_BPF"         pin blocked  as_nobody_with cap_bpf
-  tamper_case "root, CAP_BPF only"      id  blocked  as_root_with   cap_bpf
-  tamper_case "root, CAP_BPF only"      pin tampered as_root_with   cap_bpf
-  tamper_case "root, all capabilities"  pin tampered as_root
+  tamper_case "nobody, no capabilities" blocked  as_nobody
+  tamper_case "nobody, CAP_BPF"         blocked  as_nobody_with cap_bpf
+  tamper_case "root, CAP_BPF only"      blocked  as_root_with   cap_bpf
+  tamper_case "root, all capabilities"  tampered as_root
+
+  detach_case "nobody, CAP_BPF"         blocked  as_nobody_with cap_bpf
+  detach_case "root, CAP_BPF only"      tampered as_root_with   cap_bpf
 else
   check "fw starts with pinning" yes no
   sed 's/^/        /' "$log"

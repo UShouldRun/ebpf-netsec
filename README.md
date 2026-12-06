@@ -40,12 +40,13 @@ each backed by its own map:
 |-------------------------------|--------------------------|-------|
 | `cidr <a.b.c.d/len \| x::/len>` | LPM trie (one per family) | longest-prefix match on source IP |
 | `port <tcp\|udp> <port>`       | hash map                 | denylist keyed by port + protocol, both families |
-| `rate <pps> <burst>`          | LRU per-CPU hash         | token bucket per source (IPv6: per /64), no locks in hot path |
-| `rate-global <pps> <burst>`   | per-CPU array            | one bucket for every source: spoofed sources cannot multiply the rate |
+| `rate <pps> <burst>`          | LRU hash                 | GCRA token bucket per source (IPv6: per /64), shared by all CPUs (compare-and-swap, no lock) |
+| `rate-global <pps> <burst>`   | array                    | one bucket for every source: spoofed sources cannot multiply the rate |
 
 IPv4 and IPv6 are both parsed. IPv6 extension headers are walked (up to 6)
 to find the ports; a longer chain is dropped as evasive, since it only
-serves to hide the L4 header.
+serves to hide the L4 header. Frames behind one or two VLAN tags (802.1Q,
+QinQ) are parsed the same way; a deeper tag stack is dropped as evasive.
 
 Every verdict increments per-rule counters; dropped packets are sampled
 into a **ring buffer** for logging.
@@ -70,12 +71,15 @@ same rule. Raw sockets bypass these hooks: containers must run without
 ### Controller (user space, libbpf/CO-RE)
 
 Reads a declarative rule file, populates and updates the maps without
-reloading programs, pins programs and maps in bpffs, and exports counters
+reloading programs, pins its links (never its maps) in bpffs, and exports counters
 and drop logs. Rules are loaded **before** the programs attach, so there is
 no moment where the firewall is up with empty maps. Every second it
 **audits** the kernel state: rules are re-applied from memory and anything
 deleted, changed or injected in the maps — or any program detached — by
-another `CAP_BPF` process is repaired and reported (`tamper detected`). CO-RE (via BTF relocations resolved at load time) lets one
+another `CAP_BPF` process is repaired and reported (`tamper detected`). The audit
+reads at most 4096 map entries per period and resumes there the next one, so it
+costs under 1% of a core at any rule count; a 100k-rule policy is fully
+checked every 25 s. CO-RE (via BTF relocations resolved at load time) lets one
 binary run across kernel versions.
 
 ### Evaluation (vs. nftables)
@@ -155,20 +159,24 @@ are actually called end up in the binary.
 ### Run
 
 ```sh
-sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>] [-t <secs>] [-v]
+sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p <pin-dir>] [-k] [-g] [-n <s_cidr>] [-t <secs>] [-v]
 ```
 
-`-p` pins the maps and links under that bpffs directory; a pinned link keeps
-its program attached after `fw` exits, and the directory must not hold a
-previous run's pins (`fw` refuses rather than leave them pointing at old
-maps). Without `-g` the XDP program attaches in native (driver) mode or fails;
+**Fail-closed.** `fw` pins its links in `/sys/fs/bpf/fw/<ifname>` (or `-p`),
+so if it crashes or is killed the firewall keeps enforcing the last policy.
+The next `fw` on that interface takes the pinned links over in place
+(`bpf_link_update`, no gap), and a lock refuses a second `fw` while one runs.
+`SIGINT`/`SIGTERM` is a deliberate stop and removes the firewall; `-k` keeps
+it attached. Maps are never pinned: a pinned map is writable by any root-uid
+process holding `CAP_BPF`, an unpinned one only by `CAP_SYS_ADMIN`. A user
+that cannot write to bpffs gets a warning and a firewall that fails open.
+Without `-g` the XDP program attaches in native (driver) mode or fails;
 `-g` selects generic (SKB) mode for drivers without native XDP. Without
 `-c` only layer 1 runs. `kill -HUP` reloads the rule file (added and
 removed rules apply without reloading programs; a bad file keeps the old
 policy), `kill -USR1` prints the counters and the number of drop-log
 events lost to a full ring buffer. `-t` sets the tamper-audit period
-(default 1 s; `-t 0` turns it off for benchmark runs, since each audit
-re-writes every rule). Rule file syntax is documented in
+(default 1 s; `-t 0` turns it off). Rule file syntax is documented in
 `lib/controller/include/controller.h`.
 
 Messages (start-up, reloads, rule-file errors with their line number, the
@@ -227,8 +235,13 @@ sudo FW=/tmp/fw-old/build/fw tests/exploits.sh          # before
 | 1 | IPv6: denied port reached over IPv6; ports hidden behind extension headers; IPv6 services unguardable | IPv6 parser with bounded extension walk, IPv6 CIDR/rate maps, one dual-family destination trie |
 | 2 | UDP `sendto()` without `connect()` skips the connect hooks | `cgroup/sendmsg4/6` apply the same policy |
 | 3 | Spoofed sources each get a fresh per-source bucket | `rate-global` bucket over all sources |
-| 4 | A `CAP_BPF` process deletes rules or detaches programs (He et al.) | 1 s audit re-applies rules and re-attaches programs; prevention needs the container to lack `CAP_BPF` |
+| 4 | A `CAP_BPF` process deletes rules or detaches programs (He et al.) | 1 s audit re-applies rules and re-attaches programs; maps are no longer pinned, so a root-uid `CAP_BPF` process cannot reach them |
 | 5 | Programs attached before the rules: firewall "up" but empty | rules load first, attach second |
+| 6 | A blocked source hidden behind 1, 2 or 3 VLAN tags | parse up to two tags; a deeper stack is dropped as evasive |
+| 7 | One source flooding from 4 CPUs gets 4 bursts (per-CPU buckets) | GCRA state shared by all CPUs, compare-and-swap |
+| 8 | `kill -9` of `fw` detaches the firewall (fail-open) | links always pinned; a restart takes them over in place |
+
+Exploits 1–5 compare against v0.6.0 (`9f98810`), 6–8 against v1.0.7 (`bc556d7`).
 
 ### Privilege audit and map tamper (M5)
 
@@ -238,7 +251,8 @@ sudo tests/privs.sh      # add -g if native XDP fails on veth
 
 Needs `setpriv`, `capsh` and `bpftool` as well. It runs `fw` with one
 capability set per case and checks the effective set and live enforcement,
-then has a second process try to delete a rule from the pinned CIDR map:
+then has a second process try to delete a rule from the CIDR map (by id:
+`fw` pins no maps) and to detach the XDP program through its pinned link:
 
 | `fw` runs as                               | result                         |
 |--------------------------------------------|--------------------------------|
@@ -248,9 +262,10 @@ then has a second process try to delete a rule from the pinned CIDR map:
 
 | tampering process                          | result                         |
 |--------------------------------------------|--------------------------------|
-| nobody, with or without `CAP_BPF`          | blocked: `/sys/fs/bpf` is 1700 |
-| root uid + `CAP_BPF`, by map id            | blocked: needs `CAP_SYS_ADMIN` |
-| root uid + `CAP_BPF`, by pin path          | rule deleted; the self-audit (`-t`, default 1 s) restores it, see exploit 4 |
+| nobody, with or without `CAP_BPF`          | blocked: map by id needs `CAP_SYS_ADMIN`; `/sys/fs/bpf` is 1700 |
+| root uid + `CAP_BPF`, delete a rule        | blocked: no map pin, and by id needs `CAP_SYS_ADMIN` |
+| root, all capabilities, delete a rule      | rule deleted; a reload (or the self-audit) restores it |
+| root uid + `CAP_BPF`, detach via the link pin | detached; the self-audit re-attaches it within 1 s (exploit 4c) |
 
 The XDP parser reads everything at a variable offset (L4 ports after IPv4
 options, IPv6 extension headers) with `bpf_xdp_load_bytes`: a packet pointer
@@ -325,17 +340,18 @@ module (`linux-modules-extra-$(uname -r)` on kernels that do not ship it).
 ## Known issues
 
 Found by code review after the test suites passed; the exploits of
-`tests/exploits.sh` turned most of them into tests.
+`tests/exploits.sh` turned them into tests.
 
 | # | Issue | Status |
 |---|-------|--------|
 | 1 | Tiny-fragment bypass of `port` rules (first fragment cut before the ports) | fixed: unreadable TCP/UDP ports are dropped as evasive after the CIDR check |
 | 2 | UDP `sendto()` without `connect()` reaches a guarded network | fixed: `cgroup/sendmsg4/6` (exploit 2); raw sockets still bypass every socket hook, so workloads must lack `CAP_NET_RAW` |
-| 3 | IPv6 passes layer 1; VLAN-tagged frames pass layer 1 | IPv6 fixed (exploit 1); VLAN still open |
-| 4 | Rate limit per source and per CPU: spoofed sources get a fresh burst each | fixed for spoofing with `rate-global` (exploit 3); still per CPU |
-| 5 | Fails open: without `-p`, every program detaches when `fw` exits or crashes | open |
-| 6 | Map tamper by a root-uid process with `CAP_BPF` through the pinned maps | detected and repaired within one audit period (exploit 4), not prevented |
-| 7 | The 1 s self-audit reads every policy entry each period: ~1.8 µs per entry, 18% of a core at 100k rules (`bench/run.sh -a`) | open: batched reads (`BPF_MAP_LOOKUP_BATCH`) or a period that grows with the rule count |
+| 3 | IPv6 and VLAN-tagged frames pass layer 1 | fixed (exploits 1, 6): IPv6 parsed, up to two VLAN tags parsed, deeper stacks dropped |
+| 4 | Rate limit per source and per CPU | fixed: `rate-global` against spoofing (exploit 3), buckets shared by all CPUs (exploit 7) |
+| 5 | Fails open: every program detaches when `fw` exits or crashes | fixed: links always pinned, taken over on restart (exploit 8); a deliberate stop still removes them |
+| 6 | Map tamper by a root-uid process with `CAP_BPF` through the pinned maps | fixed: maps not pinned. Left: that process can still detach a program through its link pin, which the audit repairs within 1 s |
+| 7 | The self-audit read every policy entry each second: 18% of a core at 100k rules | fixed: at most 4096 entries per period, 0.84% at 100k rules (`results/audit-v108/`); a full check of 100k rules now takes 25 s |
+| 8 | Adding one rule reloads the whole file: 0.6 s at 100k rules | open: an incremental update |
 
 ## More on eBPF
 

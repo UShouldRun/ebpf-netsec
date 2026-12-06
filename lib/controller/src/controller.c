@@ -78,51 +78,70 @@ static u64 __fnv1a(u64 h, const u8* bytes, const u64 n) {
   return h;
 }
 
-/* Order-independent digest of a map's entries: sum of a hash per (key, value). The load
- * generation is zeroed first, since every apply changes it while the policy stays. */
-static error8 __controller_digest(Controller* ctl, const FwMap map, u64* digest) {
+/* Reads up to *budget entries of the cursor's map into its running digest, an
+ * order-independent sum of a hash per (key, value) with the load generation zeroed (every
+ * apply changes it while the policy stays). done: the map was read to its end. */
+static error8 __controller_walk(Controller* ctl, ControllerCursor* c, u64* budget, bool* done) {
+  const FwMap map = fw_policy_maps[c->map];
   const i32 fd = firewall_map_fd(ctl->fw, map);
   struct bpf_map_info info = {0};
   u32 s_info = sizeof(info);
   if (fd < 0 || bpf_map_get_info_by_fd(fd, &info, &s_info) != 0)
     return FW_ERR_INVAL;
 
-  u8 key[32] = {0};
-  u8 next[32] = {0};
-  u8 value[64] = {0};
-  if (info.key_size > sizeof(key) || info.value_size > sizeof(value))
+  u8
+    next[sizeof(c->key)] = {0},
+    value[64]            = {0};
+  if (info.key_size > sizeof(c->key) || info.value_size > sizeof(value))
     return FW_ERR_INVAL;
 
   /* Where the generation sits: FwRule (and FwGuard, which starts with one) at 4,
    * FwRateCfg at 20. */
   const u32 gen_at = map == FW_MAP_RATE_CFG ? offsetof(FwRateCfg, gen) : offsetof(FwRule, gen);
 
-  u64 sum = 0;
-  u64 n = 0;
-  bool have = bpf_map_get_next_key(fd, NULL, key) == 0;
-  while (have) {
-    have = bpf_map_get_next_key(fd, key, next) == 0;
-
-    if (bpf_map_lookup_elem(fd, key, value) == 0) {
-      memset(value + gen_at, 0, sizeof(u32));
-      u64 h = __fnv1a(0xCBF29CE484222325ULL, key, info.key_size);
-      sum += __fnv1a(h, value, info.value_size);
-      n++;
-    }
-
-    memcpy(key, next, sizeof(key));
+  if (!c->open) {
+    c->open = true;
+    c->have = bpf_map_get_next_key(fd, NULL, c->key) == 0;
   }
 
-  *digest = sum ^ (n * 0x9E3779B97F4A7C15ULL);
+  /* A walk that reads more entries than the map holds restarted (get_next_key on a key
+   * deleted meanwhile starts over): stop it; its digest will not match. */
+  while (c->have && *budget > 0 && c->n <= info.max_entries) {
+    c->have = bpf_map_get_next_key(fd, c->key, next) == 0;
+
+    if (bpf_map_lookup_elem(fd, c->key, value) == 0) {
+      memset(value + gen_at, 0, sizeof(u32));
+      const u64 h = __fnv1a(0xCBF29CE484222325ULL, c->key, info.key_size);
+      c->sum += __fnv1a(h, value, info.value_size);
+      c->n++;
+    }
+
+    memcpy(c->key, next, sizeof(c->key));
+    (*budget)--;
+  }
+
+  *done = !c->have || c->n > info.max_entries;
+
   return FW_OK;
 }
 
+static u64 __controller_digest_of(const ControllerCursor* c) {
+  return c->sum ^ (c->n * 0x9E3779B97F4A7C15ULL);
+}
+
 static error8 __controller_digest_all(Controller* ctl, u64 digests[]) {
-  for (u64 i = 0; i < FW_POLICY_MAPS; i++) {
-    const error8 err = __controller_digest(ctl, fw_policy_maps[i], &digests[i]);
+  for (u32 i = 0; i < FW_POLICY_MAPS; i++) {
+    ControllerCursor c = { .map = i };
+    u64 budget = ~0ULL;
+    bool done = false;
+
+    const error8 err = __controller_walk(ctl, &c, &budget, &done);
     if (err != FW_OK)
       return err;
+
+    digests[i] = __controller_digest_of(&c);
   }
+
   return FW_OK;
 }
 
@@ -228,27 +247,40 @@ error8 controller_audit(Controller* ctl, u32* repaired) {
   if (ctl->rules == NULL)
     return FW_OK; /* nothing loaded yet */
 
-  /* Read-only while nothing changed: compare each policy map with the digest
-   * taken right after the last apply. */
-  u64 now[FW_MAP_COUNT] = {0};
-  error8 err = __controller_digest_all(ctl, now);
-  if (err != FW_OK)
-    return err;
+  /* Read-only while nothing changed: walk the policy maps a budget at a time and compare
+   * each finished map with the digest taken right after the last apply. */
+  ControllerCursor* c = &ctl->cursor;
+  const u32 first = c->map;
+  u64 budget = FW_AUDIT_BUDGET;
 
-  u32 changed = 0;
-  for (u64 i = 0; i < FW_POLICY_MAPS; i++)
-    changed += now[i] != ctl->digest[i];
-  if (changed == 0)
-    return FW_OK;
+  while (budget > 0) {
+    bool done = false;
+    error8 err = __controller_walk(ctl, c, &budget, &done);
+    if (err != FW_OK)
+      return err;
 
-  /* Something outside the controller wrote to the policy: re-apply it. The new
-   * generation overwrites changed entries, the sweep removes injected ones. */
-  ctl->audit = true;
-  err = __controller_apply(ctl);
-  ctl->audit = false;
+    if (!done)
+      return FW_OK; /* budget spent: resume here next period */
 
-  *repaired += changed;
-  return err;
+    const bool changed = __controller_digest_of(c) != ctl->digest[c->map];
+    *c = (ControllerCursor){ .map = (c->map + 1) % FW_POLICY_MAPS };
+
+    if (changed) {
+      /* Something outside the controller wrote to the policy: re-apply it. The new
+       * generation overwrites changed entries, the sweep removes injected ones. */
+      ctl->audit = true;
+      err = __controller_apply(ctl);
+      ctl->audit = false;
+
+      (*repaired)++;
+      return err;
+    }
+
+    if (c->map == first)
+      return FW_OK; /* every map read once this period */
+  }
+
+  return FW_OK;
 }
 
 error8 __controller_apply(Controller* ctl) {
@@ -283,7 +315,9 @@ error8 __controller_apply(Controller* ctl) {
       return FW_ERR_MAP_UPDATE;
   }
 
-  /* What the policy looks like now: the audit compares against it. */
+  /* What the policy looks like now: the audit compares against it, from the start. */
+  ctl->cursor = (ControllerCursor){0};
+
   return __controller_digest_all(ctl, ctl->digest);
 }
 
@@ -371,7 +405,7 @@ error8 controller_dump_counters(Controller* ctl, FILE* file) {
   FwCounter evasive = {0};
   if (maps_counter_sum(firewall_map_fd(ctl->fw, FW_MAP_STATS), FW_STAT_EVASIVE, &evasive) == FW_OK &&
       evasive.packets != 0)
-    fprintf(file, "evasive: %" PRIu64 " IPv6 packets dropped (extension chain too long)\n",
+    fprintf(file, "evasive: %" PRIu64 " packets dropped (headers past the parser's reach)\n",
             evasive.packets);
 
   fprintf(file, "drop log: %" PRIu64 " events lost (ring buffer full)\n",

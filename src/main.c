@@ -5,6 +5,7 @@
 #include <getopt.h>
 #include <errno.h>
 #include <time.h>
+#include <limits.h>
 
 #include "firewall.h"
 #include "controller.h"
@@ -14,12 +15,18 @@
  * @file main.c
  * @brief fw: two-layer eBPF firewall controller
  *
- * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-t <secs>] [-v]
+ * usage: fw -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-k] [-g] [-n <s_cidr>] [-t <secs>] [-v]
+ *
+ * Fail-closed: the links are pinned (default FW_PIN_ROOT/<ifname>), so a crash or kill -9 leaves
+ * the firewall enforcing its last policy, and the next fw takes it over in place. SIGINT/SIGTERM
+ * is a deliberate stop and removes the firewall, unless -k keeps it.
  *
  * Messages go through the journal (OdenJournal): flushed to stderr after each step.
  *
  * Signals: SIGINT/SIGTERM stop, SIGHUP reloads the rule file, SIGUSR1 prints the counters.
  */
+
+#define FW_PIN_ROOT "/sys/fs/bpf/fw"
 
 static Controller ctl;
 static volatile sig_atomic_t want_reload = 0;
@@ -49,8 +56,10 @@ static f64 ms_since(const struct timespec start) {
 
 static void usage(const str8 name) {
   fprintf(stderr,
-    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-g] [-n <s_cidr>] [-t <secs>] [-v]\n"
+    "usage: %.*s -i <ifname> -r <rules> [-c <cgroup-path>] [-p <pin-dir>] [-k] [-g] [-n <s_cidr>] [-t <secs>] [-v]\n"
     "  -c  cgroup v2 directory for layer 2 (omit to run layer 1 only)\n"
+    "  -p  bpffs directory for the pinned links (default " FW_PIN_ROOT "/<ifname>)\n"
+    "  -k  keep the firewall enforcing after a clean stop (it always survives a crash)\n"
     "  -g  generic (SKB) XDP mode; without it, native mode or fail\n"
     "  -n  CIDR map size (benchmarks: 1000, 10000, 100000)\n"
     "  -t  tamper audit every <secs> seconds (default 1, 0 = off for benchmarks)\n"
@@ -64,10 +73,12 @@ i32 main(i32 argc, char** argv) {
   FirewallOpts opts = {0};
   str8 rules = STR8_NULL;
   i64 audit_secs = 1;
-  bool verbose = false;
+  bool
+    verbose = false,
+    keep    = false;
 
   i32 opt;
-  while ((opt = getopt(argc, argv, "i:c:r:p:gn:t:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "i:c:r:p:kgn:t:vh")) != -1) {
     switch (opt) {
       case 'i': {
         opts.ifname = arg_str8(optarg);
@@ -83,6 +94,10 @@ i32 main(i32 argc, char** argv) {
       }
       case 'p': {
         opts.pin_dir = arg_str8(optarg);
+        break;
+      }
+      case 'k': {
+        keep = true;
         break;
       }
       case 'g': {
@@ -126,6 +141,18 @@ i32 main(i32 argc, char** argv) {
     return EXIT_FAILURE;
   }
 
+  /* One pin directory per interface: two firewalls never take each other's links. */
+  static char pin_dir[PATH_MAX];
+  if (opts.pin_dir.str == NULL) {
+    const i32 n = snprintf(pin_dir, sizeof(pin_dir), FW_PIN_ROOT "/%.*s", STR8_FMT(opts.ifname));
+    if (n < 0 || (u64)n >= sizeof(pin_dir)) {
+      fprintf(stderr, "fw: interface name too long\n"); /* before the journal */
+      return EXIT_FAILURE;
+    }
+
+    opts.pin_dir = string8_create((u64)n, (u8*)pin_dir);
+  }
+
   if (!journal_init(verbose)) {
     fprintf(stderr, "fw: %.*s\n", STR8_FMT(error_str(FW_ERR_NOMEM)));
     return EXIT_FAILURE;
@@ -151,8 +178,6 @@ i32 main(i32 argc, char** argv) {
     goto fail;
   const f64 load_ms = ms_since(t_load);
 
-  /* TODO (security): without -p the firewall fails open: every program detaches when fw exits
-   * or crashes. Decide whether pinning should be the default. */
   err = firewall_attach(fw);
   if (err != FW_OK)
     goto fail;
@@ -161,11 +186,12 @@ i32 main(i32 argc, char** argv) {
   if (err != FW_OK)
     goto fail;
 
-  info_emitf("fw: xdp on %.*s (%s mode), layer 2 %s, audit %s",
+  info_emitf("fw: xdp on %.*s (%s mode), layer 2 %s, audit %s, %s",
              STR8_FMT(opts.ifname),
              opts.xdp_generic ? "generic" : "native",
              opts.cgroup_path.str != NULL ? "on" : "off",
-             audit_secs > 0 ? "on" : "off");
+             audit_secs > 0 ? "on" : "off",
+             firewall_pinned(fw) ? "pinned (survives a crash)" : "not pinned (fails open)");
   info_emitf("fw: %u rules loaded in %.3f ms", ctl.s_rules, load_ms);
   journal_flush();
 
@@ -224,6 +250,17 @@ i32 main(i32 argc, char** argv) {
   }
 
   controller_dump_counters(&ctl, stdout);
+
+  /* A signal is a deliberate stop: remove the firewall unless asked to keep it. Any other
+   * way out (an error below, a crash) leaves it pinned and enforcing. */
+  if (err == FW_OK && !keep && firewall_pinned(fw)) {
+    firewall_stop(fw);
+    info_emit(STR8_LIT("fw: stopped: programs detached"));
+  } else if (err == FW_OK && firewall_pinned(fw)) {
+    info_emitf("fw: stopped: the firewall stays attached, pinned at %.*s", STR8_FMT(opts.pin_dir));
+  }
+
+  journal_flush();
 
 fail:
   if (err != FW_OK)

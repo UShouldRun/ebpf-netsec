@@ -31,7 +31,7 @@ enum fw_reason {
   FW_REASON_CONNECT,                 /* layer 2: connect(2) or UDP sendto(2) */
   FW_REASON_BIND,
   FW_REASON_RATE_GLOBAL,             /* layer 1, after RATE: total across sources */
-  FW_REASON_EVASIVE                  /* layer 1: IPv6 extension chain too long to find L4 */
+  FW_REASON_EVASIVE                  /* layer 1: L4 or L3 out of reach (IPv6 extension chain, VLAN stack) */
 };
 
 /* Address family tag in events (not AF_*: no libc headers on the kernel side). */
@@ -48,7 +48,7 @@ enum fw_rate_slot {
 /* fw_stats slots: firewall-wide counters that belong to no rule. */
 enum fw_stat {
   FW_STAT_RB_LOST = 0,               /* drop-log events lost: ring buffer full */
-  FW_STAT_EVASIVE,                   /* IPv6 packets dropped: extension chain too long */
+  FW_STAT_EVASIVE,                   /* packets dropped: headers hidden past what the parser walks */
   FW_STAT_COUNT                      /* keep last */
 };
 
@@ -121,9 +121,12 @@ struct fw_rate_cfg {
   u32 gen;     /* controller load generation (rate 0 = disabled) */
 };
 
+/* Rate limiter state: GCRA (the generic cell rate algorithm), a token bucket kept as one
+ * timestamp, so every CPU can update it with a single compare-and-swap and the limit holds
+ * across CPUs. A packet passes while tat - now <= (burst - 1) * interval, and moves tat on
+ * by interval = 1 s / rate: up to `burst` back-to-back packets, then `rate` per second. */
 struct fw_rate_state {
-  u64 tokens;  /* tokens left in this source's bucket */
-  u64 last_ns; /* time of the last refill (bpf_ktime_get_ns); 0 = uninitialised */
+  u64 tat; /* theoretical arrival time of the next packet (bpf_ktime_get_ns) */
 };
 
 struct fw_counter {
@@ -157,7 +160,7 @@ _Static_assert(sizeof(struct fw_dst_key) == 24,    "FwDstKey ABI changed");
 _Static_assert(sizeof(struct fw_guard) == 32,      "FwGuard ABI changed");
 _Static_assert(sizeof(struct fw_cgroup_key) == 32, "FwCgroupKey ABI changed");
 _Static_assert(sizeof(struct fw_rate_cfg) == 24,  "FwRateCfg ABI changed");
-_Static_assert(sizeof(struct fw_rate_state) == 16, "FwRateState ABI changed");
+_Static_assert(sizeof(struct fw_rate_state) == 8,  "FwRateState ABI changed");
 _Static_assert(sizeof(struct fw_counter) == 16,   "FwCounter ABI changed");
 _Static_assert(sizeof(struct fw_event) == 64,     "FwEvent ABI changed");
 

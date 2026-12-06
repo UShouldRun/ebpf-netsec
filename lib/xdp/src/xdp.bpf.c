@@ -30,11 +30,9 @@ static __always_inline XdpParseResult __xdp_ports(struct xdp_md* ctx, const u32 
   return XDP_PARSE_OK;
 }
 
-static __always_inline XdpParseResult __xdp_parse_ipv4(struct xdp_md* ctx, void* l3, void* data_end, XdpPacket* pkt) {
-  struct iphdr* ip = l3;
-  if ((void*)(ip + 1) > data_end)
-    return XDP_PARSE_SHORT;
-
+/* ip: the IPv4 header, already readable: in the packet (untagged) or copied to the stack
+ * (tagged). l3_off: where it starts in the frame, for the reads that follow it. */
+static __always_inline XdpParseResult __xdp_parse_ipv4(struct xdp_md* ctx, const struct iphdr* ip, const u32 l3_off, XdpPacket* pkt) {
   /* IPv4 ihl is variable (options): the L4 header starts at a computed offset. */
   const u32 ihl = (u32)ip->ihl * 4;
   if (ihl < (u32)sizeof(struct iphdr))
@@ -49,7 +47,7 @@ static __always_inline XdpParseResult __xdp_parse_ipv4(struct xdp_md* ctx, void*
   if (bpf_ntohs(ip->frag_off) & IP_FRAG_OFF_MASK)
     return XDP_PARSE_FRAGMENT;
 
-  return __xdp_ports(ctx, (u32)sizeof(struct ethhdr) + ihl, pkt);
+  return __xdp_ports(ctx, l3_off + ihl, pkt);
 }
 
 static __always_inline bool __xdp_ipv6_ext(const u8 nexthdr) {
@@ -57,16 +55,12 @@ static __always_inline bool __xdp_ipv6_ext(const u8 nexthdr) {
          nexthdr == NH_AH || nexthdr == NH_DSTOPTS;
 }
 
-static __always_inline XdpParseResult __xdp_parse_ipv6(struct xdp_md* ctx, void* l3, void* data_end, XdpPacket* pkt) {
-  struct ipv6hdr* ip6 = l3;
-  if ((void*)(ip6 + 1) > data_end)
-    return XDP_PARSE_SHORT;
-
+/* ip6: the fixed IPv6 header, already readable (packet or stack copy); l3_off as for IPv4. */
+static __always_inline XdpParseResult __xdp_parse_ipv6(struct xdp_md* ctx, const struct ipv6hdr* ip6, const u32 l3_off, XdpPacket* pkt) {
   pkt->family = FW_FAMILY_IPV6;
 
   /* Not memcpy from ip6: clang may add the field offset from a register (BPF_X), and the
    * verifier allows pointer arithmetic only with an immediate without CAP_PERFMON. */
-  const u32 l3_off = (u32)sizeof(struct ethhdr);
   if (bpf_xdp_load_bytes(ctx, l3_off + (u32)offsetof(struct ipv6hdr, saddr), pkt->saddr, sizeof(pkt->saddr)) != 0 ||
       bpf_xdp_load_bytes(ctx, l3_off + (u32)offsetof(struct ipv6hdr, daddr), pkt->daddr, sizeof(pkt->daddr)) != 0)
     return XDP_PARSE_SHORT;
@@ -110,6 +104,33 @@ static __always_inline XdpParseResult __xdp_parse_ipv6(struct xdp_md* ctx, void*
   return __xdp_ports(ctx, off, pkt);
 }
 
+static __always_inline bool __xdp_vlan(const u16 proto) {
+  return proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD) ||
+         proto == bpf_htons(ETH_P_QINQ1);
+}
+
+/* A tagged frame: the L3 header at l3_off is copied to the stack, never addressed in the
+ * packet (see xdp.h). */
+static __always_inline XdpParseResult __xdp_parse_tagged(struct xdp_md* ctx, const u16 proto, const u32 l3_off, XdpPacket* pkt) {
+  if (proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr ip;
+    if (bpf_xdp_load_bytes(ctx, l3_off, &ip, sizeof(ip)) != 0)
+      return XDP_PARSE_SHORT;
+
+    return __xdp_parse_ipv4(ctx, &ip, l3_off, pkt);
+  }
+
+  if (proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr ip6;
+    if (bpf_xdp_load_bytes(ctx, l3_off, &ip6, sizeof(ip6)) != 0)
+      return XDP_PARSE_SHORT;
+
+    return __xdp_parse_ipv6(ctx, &ip6, l3_off, pkt);
+  }
+
+  return XDP_PARSE_OTHER;
+}
+
 static __always_inline XdpParseResult __xdp_parse(struct xdp_md* ctx, XdpPacket* pkt) {
   void
     *data     = (void*)(u64)ctx->data,
@@ -121,14 +142,42 @@ static __always_inline XdpParseResult __xdp_parse(struct xdp_md* ctx, XdpPacket*
 
   pkt->s_pkt = (u32)bpf_xdp_get_buff_len(ctx); /* data_end - data is pointer - pointer: !root forbids it */
 
-  if (eth->h_proto == bpf_htons(ETH_P_IP))
-    return __xdp_parse_ipv4(ctx, eth + 1, data_end, pkt);
-  if (eth->h_proto == bpf_htons(ETH_P_IPV6))
-    return __xdp_parse_ipv6(ctx, eth + 1, data_end, pkt);
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr* ip = (void*)(eth + 1);
+    if ((void*)(ip + 1) > data_end)
+      return XDP_PARSE_SHORT;
 
-  /* TODO (security): VLAN-tagged frames pass every rule; parse 802.1Q or offer a
-   * fail-closed mode for what the parser cannot read. */
-  return XDP_PARSE_OTHER;
+    return __xdp_parse_ipv4(ctx, ip, ETH_HLEN, pkt);
+  }
+
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr* ip6 = (void*)(eth + 1);
+    if ((void*)(ip6 + 1) > data_end)
+      return XDP_PARSE_SHORT;
+
+    return __xdp_parse_ipv6(ctx, ip6, ETH_HLEN, pkt);
+  }
+
+  if (!__xdp_vlan(eth->h_proto))
+    return XDP_PARSE_OTHER;
+
+  /* VLAN tags sit at fixed offsets, so they are read in place. */
+  XdpVlanHdr* tag = (void*)(eth + 1);
+  if ((void*)(tag + 1) > data_end)
+    return XDP_PARSE_SHORT;
+
+  if (!__xdp_vlan(tag->proto))
+    return __xdp_parse_tagged(ctx, tag->proto, ETH_HLEN + (u32)sizeof(XdpVlanHdr), pkt);
+
+  XdpVlanHdr* inner = tag + 1;
+  if ((void*)(inner + 1) > data_end)
+    return XDP_PARSE_SHORT;
+
+  if (!__xdp_vlan(inner->proto))
+    return __xdp_parse_tagged(ctx, inner->proto, ETH_HLEN + FW_VLAN_MAX * (u32)sizeof(XdpVlanHdr), pkt);
+
+  /* More tags than FW_VLAN_MAX: whatever is inside is out of the parser's reach. */
+  return XDP_PARSE_EVASIVE;
 }
 
 static __always_inline bool __xdp_match_cidr(const XdpPacket* pkt, u32* rule_id) {
@@ -168,47 +217,43 @@ static __always_inline bool __xdp_match_port(const XdpPacket* pkt, u32* rule_id)
   return true;
 }
 
-/* Token bucket: refill by elapsed time, then take one token. true = no token left. */
-static __always_inline bool __xdp_bucket_empty(FwRateState* state, const FwRateCfg* cfg, const u64 now) {
-  if (state->tokens > cfg->burst)
-    state->tokens = cfg->burst;
+/* GCRA (see FwRateState): true = over the rate. Every CPU updates the same state with a
+ * compare-and-swap; one that loses the race re-reads and tries again, and a state too
+ * contended to update in FW_RATE_CAS_TRIES attempts counts as over: that is a flood. */
+static __always_inline bool __xdp_rate_over(FwRateState* state, const FwRateCfg* cfg, const u64 now) {
+  const u64 interval = FW_NSEC_PER_SEC / cfg->rate;
+  if (interval == 0)
+    return false; /* more than 10^9 packets/s: no limit */
 
-  u64 elapsed = now - state->last_ns;
+  /* burst is capped so (burst - 1) * interval (interval <= 10^9) stays within 64 bits. */
+  const u64 burst = cfg->burst > FW_RATE_BURST_MAX ? FW_RATE_BURST_MAX : cfg->burst;
+  const u64 limit = (burst - 1) * interval;
 
-  /* Refill in two parts so the multiplication stays bounded. */
-  u64 add = (elapsed / 1000000000ULL) * cfg->rate
-          + ((elapsed % 1000000000ULL) * cfg->rate) / 1000000000ULL;
+#pragma unroll
+  for (i32 i = 0; i < FW_RATE_CAS_TRIES; i++) {
+    const u64 tat  = *(volatile u64*)&state->tat;
+    const u64 base = tat > now ? tat : now;
+    if (base - now > limit)
+      return true;
 
-  if (add) {
-    if (add >= cfg->burst - state->tokens)
-      state->tokens = cfg->burst;
-    else
-      state->tokens += add;
-    state->last_ns = now;
+    if (__sync_val_compare_and_swap(&state->tat, tat, base + interval) == tat)
+      return false;
   }
 
-  if (state->tokens == 0)
-    return true;
-
-  state->tokens--;
-  return false;
+  return true;
 }
 
-/* The bucket for key in map, created full on first sight. */
-static __always_inline FwRateState* __xdp_bucket(void* map, const void* key, const FwRateCfg* cfg, const u64 now) {
+/* The rate state for key in map, created on first sight with tat = 0: a full burst. */
+static __always_inline FwRateState* __xdp_rate_state(void* map, const void* key) {
   FwRateState* state = bpf_map_lookup_elem(map, key);
+  if (state != NULL)
+    return state;
 
-  /* A per-CPU map can expose a zero-initialised copy created by another CPU. */
-  if (state == NULL || state->last_ns == 0) {
-    FwRateState init = {
-      .tokens  = cfg->burst,
-      .last_ns = now,
-    };
-    bpf_map_update_elem(map, key, &init, BPF_ANY);
-    state = bpf_map_lookup_elem(map, key);
-  }
+  /* Another CPU may create it first: NOEXIST keeps its state, and either way it exists now. */
+  const FwRateState init = { .tat = 0 };
+  bpf_map_update_elem(map, key, &init, BPF_NOEXIST);
 
-  return state;
+  return bpf_map_lookup_elem(map, key);
 }
 
 static __always_inline const FwRateCfg* __xdp_rate_cfg(const u32 slot) {
@@ -224,17 +269,15 @@ static __always_inline bool __xdp_over_rate(const XdpPacket* pkt, u32* rule_id) 
   if (cfg == NULL)
     return false;
 
-  u64 now = bpf_ktime_get_ns();
   FwRateState* state = NULL;
-
   if (pkt->family == FW_FAMILY_IPV4) {
-    state = __xdp_bucket(&fw_rate, &pkt->saddr[0], cfg, now);
+    state = __xdp_rate_state(&fw_rate, &pkt->saddr[0]);
   } else {
     u64 prefix = ((u64)pkt->saddr[1] << 32) | pkt->saddr[0]; /* the source /64 */
-    state = __xdp_bucket(&fw_rate6, &prefix, cfg, now);
+    state = __xdp_rate_state(&fw_rate6, &prefix);
   }
 
-  if (state == NULL || !__xdp_bucket_empty(state, cfg, now))
+  if (state == NULL || !__xdp_rate_over(state, cfg, bpf_ktime_get_ns()))
     return false;
 
   *rule_id = cfg->rule_id;
@@ -246,11 +289,9 @@ static __always_inline bool __xdp_over_global_rate(u32* rule_id) {
   if (cfg == NULL)
     return false;
 
-  u64 now = bpf_ktime_get_ns();
   u32 zero = 0;
-  FwRateState* state = __xdp_bucket(&fw_rate_global, &zero, cfg, now);
-
-  if (state == NULL || !__xdp_bucket_empty(state, cfg, now))
+  FwRateState* state = bpf_map_lookup_elem(&fw_rate_global, &zero); /* an array: always there */
+  if (state == NULL || !__xdp_rate_over(state, cfg, bpf_ktime_get_ns()))
     return false;
 
   *rule_id = cfg->rule_id;
@@ -270,10 +311,11 @@ i32 fw_xdp(struct xdp_md* ctx) {
   if (res == XDP_PARSE_SHORT || res == XDP_PARSE_OTHER)
     return XDP_PASS; /* truncated or not IP: let the stack decide */
 
-  if (__xdp_match_cidr(&pkt, &rule_id)) {
+  /* family 0: L3 never reached (a VLAN stack too deep), so there is no source to check. */
+  if (pkt.family != 0 && __xdp_match_cidr(&pkt, &rule_id)) {
     reason = FW_REASON_CIDR;
   } else if (res == XDP_PARSE_EVASIVE) {
-    /* L4 hidden behind extension headers: the port rules cannot be checked. */
+    /* Headers hidden past what the parser walks: the rules cannot be checked. */
     reason = FW_REASON_EVASIVE;
   } else if (res == XDP_PARSE_OK) {
     /* Non-first fragments carry no ports and are not rate-limited: their first

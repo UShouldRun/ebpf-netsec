@@ -109,7 +109,7 @@ counter() { # rule id → packets in the last dump (each dump ends with "drop lo
                   END { print last + 0 }' "$WORK/out"
 }
 
-evasive() { # IPv6 packets dropped as evasive, in the last dump
+evasive() { # packets dropped as evasive (headers past the parser's reach), in the last dump
   awk '/^evasive:/ { cur = $2 } /drop log:/ { last = cur + 0; cur = 0 } END { print last + 0 }' "$WORK/out"
 }
 
@@ -124,6 +124,7 @@ cleanup() {
   ip netns del $NS 2>/dev/null
   ip link del $HOST_IF 2>/dev/null
   for d in allowed denied; do rmdir "$CG/$d" 2>/dev/null; done
+  rm -rf "/sys/fs/bpf/fw/$HOST_IF" # links a killed fw left pinned (exploit 8)
   rmdir "$CG" 2>/dev/null
   echo "logs kept in $WORK"
 }
@@ -135,7 +136,8 @@ setup_env() { # [-g]
   trap cleanup EXIT
 
   ip netns add $NS
-  ip link add $HOST_IF type veth peer name $PEER_IF
+  # 4 queues each way: senders on different CPUs reach XDP on different CPUs (exploit 7).
+  ip link add $HOST_IF numtxqueues 4 numrxqueues 4 type veth peer name $PEER_IF numtxqueues 4 numrxqueues 4
   ip link set $PEER_IF netns $NS
   ip addr add $HOST/24 dev $HOST_IF
   ip addr add $HOST6/64 dev $HOST_IF nodad

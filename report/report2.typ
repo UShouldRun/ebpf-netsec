@@ -27,17 +27,19 @@
     and 27–44% less in a KVM guest, flat from 1k to 100k rules while
     nftables' cost grows, with no added latency and no loss of
     legitimate traffic; on a `virtio_net` NIC, under the same 690 kpps
-    flood, it used 48% less CPU. Ten
-    attacks on the firewall itself (IPv6 evasion, UDP `sendto()`,
-    spoofed-source floods, map tamper, a startup window) were all open on
-    the first complete build and all closed on the final one. The
+    flood, it used 48% less CPU. Eight
+    attacks on the firewall itself (IPv6 evasion, VLAN tags, UDP
+    `sendto()`, spoofed and multi-CPU floods, map tamper, a startup
+    window, a crash of the controller), fifteen checks in all, each
+    worked on an earlier build and none works on the final one. The
     firewall loads and enforces with only `CAP_BPF` and `CAP_NET_ADMIN`,
     as root or as an unprivileged user, but only after we rewrote its
     parser: the verifier refuses variable-offset packet pointer arithmetic
     without `CAP_PERFMON`. A privilege audit shows `CAP_SYS_ADMIN` alone
-    suffices to run it, and a map-tamper test shows any root-uid process
-    holding `CAP_BPF` can rewrite the policy through its pinned maps,
-    which the self-audit repairs within a second but cannot prevent.
+    suffices to run it, and a map-tamper test showed that any root-uid
+    process holding `CAP_BPF` could rewrite the policy through pinned
+    maps. The final build pins only its links, which closes that route;
+    a program detached through a link is re-attached within a second.
   ],
 )
 
@@ -82,13 +84,14 @@ Our contributions are:
 - a policy test suite of 48 positive and negative cases covering every
   rule class at both layers, runtime reload and failure behaviour, and
   the same policy enforced on two podman containers;
-- an exploit suite of ten attacks on the firewall itself, each shown
-  open on the first complete build and closed on the final one;
+- an exploit suite of eight attacks (fifteen checks) on the firewall
+  itself, each shown open on an earlier build and closed on the final
+  one;
 - a benchmark harness that measures receive cost per packet on an
   isolated core, against nftables and against no filter, at 1k, 10k
   and 100k rules, and a second comparison on a `virtio_net` NIC;
-- a privilege audit over seven capability sets and a map-tamper test
-  over five attackers, and the verifier failure we had to design
+- a privilege audit over seven capability sets and a tamper test of
+  six attacks on the maps and links, and the verifier failure we had to design
   around to reach the least-privilege result.
 
 §2 states the security assumptions, §3 the prototype, §4 the
@@ -155,12 +158,19 @@ the ports, then applies its checks in order; the first match drops.
     table.header[Rule class][Map][Why this map],
     [CIDR blocklist], [LPM trie], [longest-prefix match on the source address],
     [Port/protocol], [hash], [exact match on destination port and protocol],
-    [Rate limit], [LRU per-CPU hash], [a per-source token bucket (IPv6 per /64, which one host controls) with no lock in the hot path; LRU so a spoofed flood cannot fill it],
-    [Global rate], [per-CPU array], [one bucket for all sources together, so a new spoofed source per packet does not escape the limit],
+    [Rate limit], [LRU hash], [a per-source token bucket (IPv6 per /64, which one host controls) shared by all CPUs; LRU so a spoofed flood cannot fill it],
+    [Global rate], [array], [one bucket for all sources together, so a new spoofed source per packet does not escape the limit],
   ),
 ) <tab-l1>
 
 Each address family has its own CIDR trie; port rules apply to both.
+Frames behind one or two VLAN tags (802.1Q, QinQ) are parsed like
+untagged ones, with the IP header copied to the stack since it sits at
+a different offset; a deeper tag stack is dropped as evasive. A
+bucket is kept in GCRA form (the generic cell rate algorithm of ATM traffic shaping),
+as one timestamp, the theoretical arrival time of the next packet,
+which every CPU updates with a single compare-and-swap: no lock, and a
+flood spread over several CPUs still gets the configured rate.
 IPv6 extension headers are walked in an unrolled loop of at most six
 steps, which bounds the verifier's path count; a transport header
 hidden beyond them, or a TCP or UDP header too short to hold its ports,
@@ -198,11 +208,18 @@ stays. It then writes the new entries over the old ones and deletes the
 entries of the previous load, so the maps are never empty in between.
 Each rule gets a per-CPU packet and byte counter, and dropped packets
 are sampled (1 in 1024) into a ring buffer for the drop log, whose
-losses are counted rather than hidden. With `-p`, programs and maps are
-pinned in bpffs; a pinned link keeps a program attached after `fw`
-exits. The controller refuses a pin directory that already holds a
-previous run's objects, since pinning over them would leave the paths
-pointing at maps the running firewall no longer uses (§6).
+losses are counted rather than hidden.
+
+The firewall fails closed. The controller pins its links (never its
+maps) in a bpffs directory per interface, so a crash or a `kill -9`
+leaves the programs attached and enforcing the last policy. The next
+controller on that interface takes the pinned links over with
+`bpf_link_update`, swapping its program in atomically, and a lock on
+the directory refuses a second controller while one runs. Only a
+deliberate stop (`SIGTERM`) removes the firewall, and `-k` keeps it.
+Maps stay unpinned because a pin is a file its owner can open: a
+root-uid process with `CAP_BPF` could write a pinned map, while an
+unpinned one is reachable only by id, which needs `CAP_SYS_ADMIN`.
 
 Every second (`-t`) the controller audits itself. It computes an
 order-independent digest of each policy map, with the reload generation
@@ -211,7 +228,9 @@ if any map differs, it re-applies the rule file, which also removes
 injected entries. It then checks that its XDP program is still the one
 on the interface and that each cgroup hook is still attached, and
 re-attaches what is missing. Both repairs are logged as `tamper
-detected`.
+detected`. To bound its cost, each period reads at most 4096 map
+entries and resumes there the next one: a policy of $N$ entries is
+checked in full every $ceil(N slash 4096)$ periods, 25 s at 100k rules.
 
 #pagebreak()
 
@@ -274,16 +293,17 @@ containers.
 bounding set reduced by `setpriv`, or the unprivileged user `nobody`
 with ambient capabilities via `capsh`), reads the effective set from
 `/proc/<pid>/status`, and checks live enforcement at both layers. It
-then runs `fw` with pinned maps and its self-audit off, and lets five
-attackers try to delete the blocked source from the CIDR map with
-`bpftool`. A deletion counts as a successful tamper only if the blocked
-source's traffic then gets through; the test also checks that a reload
-restores the rule.
+then runs `fw` with its self-audit off and lets attackers with
+different privileges try to delete the blocked source from the CIDR
+map with `bpftool`, and to detach the XDP program through its pinned
+link. A tamper counts only if the blocked source's traffic then gets
+through; the test also checks that a reload restores a deleted rule.
 
-`tests/exploits.sh` runs ten attacks on the firewall, each against a
-fresh instance, and prints `BLOCKED` or `OPEN`. We ran it against two
-builds: v0.6.0, the first that implemented the whole proposal, and the
-final one.
+`tests/exploits.sh` runs eight attacks (fifteen checks) on the
+firewall, each against a fresh instance, and prints `BLOCKED` or
+`OPEN`. We ran it against the build each attack was found on, v0.6.0
+(the first that implemented the whole proposal) for 1–5 and v1.0.7
+for 6–8, and against the final one.
 
 == Performance (M4)
 
@@ -464,7 +484,8 @@ rates of @tab-m4-veth come from veth, which understates XDP's lead.
     [Drop-log events lost], [–], [–], [0],
     [CIDR map memory at 1k / 10k / 100k rules], [–], [not measured], [52 KB / 520 KB / 5.2 MB],
     [`fw`'s own CPU, no traffic, audit off (% of a core)], [–], [–], [0.03],
-    [`fw`'s own CPU, no traffic, 1 s audit, 1k / 10k / 100k rules], [–], [–], [0.26 / 1.8 / 18.0],
+    [`fw`'s own CPU, 1 s audit reading every entry (v1.0.7), 1k / 10k / 100k rules], [–], [–], [0.26 / 1.8 / 18.0],
+    [`fw`'s own CPU, 1 s audit reading 4096 entries a period (final), 1k / 10k / 100k rules], [–], [–], [0.26 / 0.66 / 0.84],
   ),
 ) <tab-m4-other>
 
@@ -475,23 +496,22 @@ The CIDR map costs 52 bytes per rule on Linux 6.8 and 36 on Linux 7.2,
 linear in the rule count; the two kernels account map memory
 differently.
 
-*The price of the self-audit.* Every second the audit walks every
-policy map, with two `bpf()` calls per entry (next key and lookup), to
-recompute its digests. Without traffic, `fw` used 0.03% of a core with
-the audit off and 0.26% / 1.8% / 18.0% with it on at 1k / 10k / 100k
-rules (@tab-m4-other, standard deviation under 3%): linear in the
-policy, about 1.8 µs per entry, so each pass over 100k rules takes
-about 180 ms of CPU, every second. On the host that is more than XDP
-saves over nftables at 1 Mpps with 100k rules (11.6 points of the
-receive core, 83.0% against 71.4%), and it is paid all the time, flood
-or not, though on another core than the receive path. At 100k rules
-the 1 s audit cancels the CPU advantage of RQ1 until the flood passes
-about 1.3 Mpps (180 ms over the 134 ns XDP saves per packet); at 10k rules it costs a tenth as much. It also blocks the
-controller's event loop while it runs, delaying the drop log and
-signals by up to that long. Batched map reads (`BPF_MAP_LOOKUP_BATCH`)
-would cut the system calls per entry, and a period that grows with the
-rule count would bound the cost, at the price of a longer tamper
-window; we did neither.
+*The price of the self-audit.* The audit recomputes its digests with
+two `bpf()` calls per entry (next key and lookup). In v1.0.7 it read
+every policy entry every second: without traffic, `fw` used 0.03% of a
+core with the audit off and 0.26% / 1.8% / 18.0% with it on at 1k /
+10k / 100k rules (@tab-m4-other, standard deviation under 3%), about
+1.8 µs per entry. At 100k rules that was more than XDP saves over
+nftables at 1 Mpps (11.6 points of the receive core), so the audit
+cancelled the CPU advantage of RQ1 below about 1.3 Mpps, and it
+blocked the controller's event loop for 180 ms each second. The final
+build reads at most 4096 entries a period and resumes there the next
+one: 0.84% of a core at 100k rules, 21 times less, and never more than
+about 7 ms per period. The price is detection time: a change to a
+100k-rule policy is found within 25 s instead of 1 s. Attachments are
+still checked every second, and since the maps are no longer pinned
+(§5.3), changing them needs `CAP_SYS_ADMIN`, so the slower map check
+covers an attacker who already holds more than the firewall.
 
 #figure(
   caption: [Rule load and update time (ms), host / KVM guest, mean of 5
@@ -528,7 +548,10 @@ rules became about 55% slower (346 → 549 ms at 100k): a load now
 validates the whole file before touching a map, then sweeps out the
 previous generation and takes the digests the audit compares against,
 and each step walks every entry. That is the price of an atomic reload
-and of tamper detection.
+and of tamper detection. The veth and NIC tables were measured on
+v1.0.7; the fixes of v1.0.8 (§5.4: VLAN parsing, shared rate buckets,
+link pinning) add one comparison to the path an untagged IPv4 packet
+takes to a CIDR drop, and the audit figures above are v1.0.8's.
 
 == Least privilege (M5, RQ2)
 
@@ -562,44 +585,53 @@ for any other reason can therefore load this firewall, or a program
 that undoes it.
 
 #figure(
-  caption: [Map tamper: a second process tries to delete the blocked
-  source from the pinned CIDR map while `fw` runs with `CAP_BPF` +
-  `CAP_NET_ADMIN` and its self-audit off.],
+  caption: [Tamper: while `fw` runs with `CAP_BPF` + `CAP_NET_ADMIN` and
+  its self-audit off, a second process tries to delete the blocked
+  source from the CIDR map, or to detach the XDP program through its
+  pinned link. Final build; v1.0.7 pinned its maps.],
   table(
     columns: (auto, auto, 1fr),
     table.header[Attacker][Route][Result],
-    [nobody], [pin path], [blocked: `/sys/fs/bpf` is mode 1700],
-    [nobody + `CAP_BPF`], [pin path], [blocked: `CAP_BPF` does not override file permissions],
-    [root uid + `CAP_BPF`], [map id], [blocked: opening a map by id needs `CAP_SYS_ADMIN`],
-    [root uid + `CAP_BPF`], [pin path], [*tampered*: the blocked source got through; a reload restored the rule],
-    [root, all capabilities], [pin path], [*tampered*; a reload restored the rule],
+    [nobody], [map by id], [blocked: opening a map by id needs `CAP_SYS_ADMIN`],
+    [nobody + `CAP_BPF`], [map by id], [blocked, as above],
+    [root uid + `CAP_BPF`], [map by id], [blocked, as above; in v1.0.7 it went through the map's pin and *tampered*],
+    [root, all capabilities], [map by id], [*tampered*; a reload restored the rule],
+    [nobody + `CAP_BPF`], [link pin], [blocked: `/sys/fs/bpf` is mode 1700],
+    [root uid + `CAP_BPF`], [link pin], [*detached*: the blocked source got through],
   ),
 ) <tab-m5-tamper>
 
-@tab-m5-tamper answers the second part of RQ2. Two fences protect the policy
-from a local attacker: file permissions on bpffs and the capability to
-use `bpf()` at all. A process needs to pass both, and a root-uid
-process with `CAP_BPF`, which is less than the firewall itself holds,
-does: it owns the pin files, so file permissions do not stop it, and
-`CAP_BPF` lets it write the map. This is the map-tamper attack of
-@he2023crosscontainer applied to our own firewall. With the self-audit
-on, the controller notices the change within one audit period and
-restores the policy (exploit 4 below), but cannot stop it happening.
+@tab-m5-tamper answers the second part of RQ2. Two fences protect the
+policy from a local attacker: file permissions on bpffs and the
+capability to use `bpf()` at all. A root-uid process with `CAP_BPF`,
+which is less than the firewall itself holds, passes both for anything
+pinned: it owns the pin files, so file permissions do not stop it. In
+v1.0.7 that let it delete rules through the pinned maps, the
+map-tamper attack of @he2023crosscontainer applied to our own
+firewall. The final build pins no maps, so the only route left to them
+is the map id, which needs `CAP_SYS_ADMIN`. The pinned links, which
+make the firewall fail closed, remain a route: through one the same
+process detached the XDP program. The self-audit re-attaches it within
+one period (exploit 4c), but cannot stop it happening; a different
+owner for the pin directory or a BPF LSM policy would (§7).
 
 == Attacking the firewall (M5)
 
 The test suites are conformance tests: they check that each rule does
 what it says, with well-formed traffic. A review of the code with an
 attacker's eye, after they passed, found ways around the policy they do
-not exercise. We wrote each as an attack and ran it against the first
-complete build (v0.6.0) and the final one (@tab-exploits).
+not exercise. We wrote each as an attack and ran it against the build
+it was found on and the final one (@tab-exploits): v0.6.0, the first
+complete build, for 1–5, and v1.0.7 for 6–8, found when we evaluated
+the project after the first round of fixes.
 
 #figure(
-  caption: [Exploits against the first complete build and the final
-  one. All ten checks were open before and closed after.],
+  caption: [Exploits against the build each was found on (v0.6.0 for
+  1–5, v1.0.7 for 6–8) and the final one. All fifteen checks were open
+  before and closed after.],
   table(
     columns: (auto, 1fr, 1fr, 1fr),
-    table.header[\#][Attack][v0.6.0][Final],
+    table.header[\#][Attack][Before][Final],
     [1a], [TCP over IPv6 to a denied port], [OPEN: connected], [BLOCKED: timeout],
     [1b], [denied port hidden behind 7 IPv6 extension headers], [OPEN: 0 / 5 dropped], [BLOCKED: 5 / 5 dropped],
     [1c], [guarded service reached over native IPv6], [OPEN: IPv6 destinations cannot be guarded], [BLOCKED: EPERM],
@@ -610,6 +642,11 @@ complete build (v0.6.0) and the final one (@tab-exploits).
     [4c], [XDP program detached], [OPEN: blocked source pings], [BLOCKED: re-attached],
     [4d], [cgroup programs detached (6 links)], [OPEN: connect allowed], [BLOCKED: re-attached],
     [5],  [blocked source probes while 100k rules load], [OPEN: 59 / 300 replies], [BLOCKED: 0 / 300],
+    [6a], [blocked source behind one VLAN tag], [OPEN: 0 / 5 dropped], [BLOCKED: 5 / 5 dropped],
+    [6b], [the same behind two tags (QinQ)], [OPEN: 0 / 5 dropped], [BLOCKED: 5 / 5 dropped],
+    [6c], [the same behind three tags], [OPEN: 0 / 5 dropped], [BLOCKED: 5 / 5 dropped as evasive],
+    [7],  [one source flooding from 4 CPUs, `rate 100 100`], [OPEN: 400 / 4000 passed], [BLOCKED: 100 / 4000 passed],
+    [8],  [blocked source after `kill -9` of `fw`], [OPEN: 3 / 3 replies], [BLOCKED: 0 / 3],
   ),
 ) <tab-exploits>
 
@@ -645,13 +682,36 @@ and the connect guard and detached the XDP program and all six cgroup
 links. On v0.6.0 every change was permanent. With the self-audit, every
 one was repaired within the 2.5 s the test waits, and logged; in three
 of the four the repair landed before the probe that ran right after the
-attack, and in 4b the window is visible.
+attack, and in 4b the window is visible. The attacker here is full
+root; one with only `CAP_BPF` can no longer reach the maps at all
+(@tab-m5-tamper).
 
 *5. Startup window.* The first controller attached the programs, then
 loaded the rules: in between, the programs ran on empty maps while the
 firewall looked up. With 100k rules, 59 of 300 probes from a blocked
 source were answered after the XDP program appeared on the interface.
 The rules are now written first; 0 of 300 were answered.
+
+*6. VLAN tags.* The parser read untagged frames only and passed
+everything else, so a blocked source behind one 802.1Q tag got
+through, and so did one behind two. The parser now reads up to two
+tags; behind three, the IP header is out of its reach, and the frame
+is dropped as evasive, by the same reasoning as 1b. Whether a frame
+arrives tagged depends on the driver: a NIC that strips the tag in
+hardware hands XDP an untagged frame, which was always filtered.
+
+*7. One source, many CPUs.* The buckets lived in per-CPU maps, so
+each CPU gave a source its own full burst: four senders on four CPUs
+got exactly four bursts through (400 of 4000). The buckets are now
+shared: each is one timestamp, updated with compare-and-swap, and
+exactly one burst (100) got through.
+
+*8. Crash.* Links that are not pinned close with the process that
+holds them, so killing `fw` removed the firewall: the blocked source
+was answered right away. Pinned links outlive the controller: after
+`kill -9` the blocked source got no reply, and the next `fw` took all
+seven links over in place, without a gap. A deliberate `SIGTERM` still
+removes the firewall, since an operator who stops it means it.
 
 #pagebreak()
 
@@ -733,7 +793,18 @@ requires. QEMU's `virtio_net` attached natively at once.
 second run over the same pin directory kept running while the pinned
 paths still named the previous run's maps. Tools reading those paths,
 or an attacker editing them, would act on maps the firewall no longer
-used. The controller now refuses such a directory.
+used. Refusing such a directory fixed that; making the firewall fail
+closed turned it around, since a crashed run's pins are now the
+firewall itself: the next run takes the links over, removes any map
+pins an older build left, and checks that each pinned link belongs to
+its own interface and cgroup before touching it.
+
+*Toolchain: 128-bit arithmetic.* An overflow check in the rate limiter,
+`burst - 1 > ~0 / interval`, made clang emit a call to `__multi3`, a
+128-bit multiplication BPF does not have, and the object failed to
+build. Capping the burst at $2^32$ keeps the product in 64 bits. The
+compare-and-swap itself needs the version 3 BPF instruction set
+(`-mcpu=v3`, Linux 5.12), within our minimum of 5.18.
 
 #pagebreak()
 
@@ -745,34 +816,38 @@ may do, and make the policy's integrity observable.
 
 == Known bypasses and their status
 
+All six bypasses of the code review are closed or reduced to a smaller
+residue, each with an exploit that shows it before and after.
+
 + *Tiny-fragment attack on `port` rules:* closed. A TCP or UDP header
   too short for its ports is dropped as evasive after the CIDR check
-  (§5.4, exploit 1).
+  (exploit 1).
 + *UDP egress bypass at layer 2:* closed by the `sendmsg` hooks
   (exploit 2). Raw sockets bypass every socket hook, so workloads must
   not hold `CAP_NET_RAW`.
-+ *IPv6 and VLAN-tagged frames:* IPv6 closed (exploit 1); VLAN-tagged
-  frames still pass layer 1.
-+ *Rate limit:* spoofing closed by the global limit (exploit 3); the
-  buckets are still per CPU.
-+ *Fail-open:* open. Without `-p`, every program detaches when `fw`
-  exits or crashes.
-+ *Map tamper:* detected and repaired within one audit period
-  (exploit 4), not prevented.
++ *IPv6 and VLAN-tagged frames:* closed (exploits 1 and 6).
++ *Rate limit:* closed: spoofing by the global limit (exploit 3), and
+  the per-CPU multiplication by shared buckets (exploit 7).
++ *Fail-open:* closed for crashes (exploit 8): the pinned links keep
+  enforcing. A user who cannot write to bpffs gets a warning and an
+  unpinned firewall that still fails open.
++ *Map tamper:* closed for a root-uid process with `CAP_BPF`, which
+  can no longer reach the maps. Left: such a process can detach a
+  program through its pinned link, which the audit repairs within a
+  second (exploit 4c), and full root can do anything.
 
 == Countermeasures
 
-- *Map tamper by a root-uid process with `CAP_BPF`.* Run the
-  controller under a dedicated non-root user (the audit shows it
-  works) and give the pin directory to that user, so other root-uid
-  processes without `CAP_DAC_OVERRIDE` cannot open the maps; or do not
-  pin maps at all, which removes the path entirely at the cost of
-  external inspection. A BPF LSM program guarding `bpf()` map access
-  would close the gap for any user @kernel-bpf-lsm.
-- *Detecting tamper.* Implemented: the self-audit compares map digests
-  and attachments every second and restores and logs any difference
-  (exploit 4). An attacker who knows the period can still act inside
-  it; detection bounds the exposure, it does not remove it.
+- *Detaching through a pinned link.* Run the controller under a
+  dedicated non-root user (the audit shows it works) that owns the pin
+  directory, so other root-uid processes without `CAP_DAC_OVERRIDE`
+  cannot open the links. A BPF LSM program guarding `bpf()` would
+  close the gap for any user @kernel-bpf-lsm, but loading one needs
+  `CAP_PERFMON` and more, which least privilege rules out here.
+- *Detecting tamper.* Implemented: the self-audit restores and logs
+  any change to a map or an attachment. An attacker who knows the
+  period can still act inside it; detection bounds the exposure, it
+  does not remove it.
 - *`CAP_SYS_ADMIN` in containers.* Deny it to workloads; with
   `CAP_BPF` and `CAP_NET_ADMIN` available separately since Linux 5.8,
   no part of this firewall needs it. BPF tokens @lwn-bpf-token are the
@@ -789,11 +864,10 @@ may do, and make the policy's integrity observable.
 - *Workload:* one flow from one source, received on one core, and /32
   rules only: the trie never matches across prefix lengths, and
   scaling over several receive queues is not measured.
-- *Self-audit cost:* about 1.8 µs per policy entry each period, 18% of
-  a core at 100k rules with the default 1 s (§5.2).
-- *Open bypasses:* VLAN-tagged frames, fail-open without `-p`, tamper
-  inside one audit period, and per-CPU rate buckets, which give a flood
-  spread over N CPUs N times the configured rate (§7.1).
+- *Tamper window:* attachments are checked every second, but a full
+  check of the maps takes $ceil(N slash 4096)$ seconds, 25 s at 100k
+  rules (§5.2); a detach through a pinned link is repaired, not
+  prevented (§7.1).
 - *Identity:* a restarted container gets a new cgroup, and its rules no
   longer match until the rule file is regenerated and reloaded.
 - *Update model:* adding one rule reloads the whole rule file.
@@ -817,13 +891,14 @@ make && make check                   # build/fw; rule-parser self-check
 sudo tests/run.sh                    # M3: 48 checks
 sudo tests/containers.sh <if> <ip>   # use case B on podman
 sudo tests/privs.sh                  # M5: privilege audit and map tamper
-sudo tests/exploits.sh               # M5: ten exploits (FW=<old build> for "before")
+sudo tests/exploits.sh               # M5: eight exploits (FW=<old build> for "before")
 sudo bench/run.sh                    # M4 on veth: results.csv, summary.md, env.txt
 sudo bench/nic.sh <if> <src> <peer>  # M4 on a NIC, under an external flood
 ```
 
 The benchmark runs reported here are kept in `results/m4-20261206-host/`
-(final build, host), `results/audit-20261206/` (self-audit cost, host), `results/m4-20261205/` (host, build before the
+(final build, host), `results/audit-20261206/` and `results/audit-v108/`
+(self-audit cost before and after its budget, host), `results/m4-20261205/` (host, build before the
 exploit fixes) and `results/m4-20261206/` (final build, KVM guest), each with
 raw measurements, summary and environment; the NIC run is in
 `results/nic-20261206/`.
@@ -886,17 +961,20 @@ cannot build its own packets.
 
 *RQ2.* The firewall runs with exactly `CAP_BPF` and `CAP_NET_ADMIN`,
 even without root, once its parser avoids what the verifier reserves
-for `CAP_PERFMON`. Least privilege does not protect the policy, though:
-a root-uid process with `CAP_BPF` alone rewrote it through the pinned
-maps, and `CAP_SYS_ADMIN` alone could run the whole firewall. The
-self-audit turns that silent rewrite into a logged one, repaired within
-a second, at a cost linear in the policy: 18% of a core at 100k rules.
+for `CAP_PERFMON`. Least privilege does not protect the policy by
+itself, though: a root-uid process with `CAP_BPF` alone rewrote it
+through pinned maps, and `CAP_SYS_ADMIN` alone could run the whole
+firewall. Pinning only the links closed the first route while keeping
+the firewall up through a crash; the one that remains, detaching a
+program through its link, the self-audit repairs within a second, at a
+bounded cost of under 1% of a core.
 
-The attacks that worked against our first complete build were not
-exotic. They used another address family, another system call, another
-source address, or the order of two lines in `main()`. Each was closed
-by applying the same policy to the path it missed, and each now has a
-test that shows it before and after.
+The attacks that worked against our builds were not exotic. They used
+another address family, another frame format, another system call,
+another source address, another CPU, the order of two lines in
+`main()`, or the controller's death. Each was closed by applying the
+same policy to the path it missed, and each now has a test that shows
+it before and after.
 
 #pagebreak()
 

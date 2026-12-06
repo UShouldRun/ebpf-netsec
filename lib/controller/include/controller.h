@@ -43,6 +43,10 @@
  * - After every apply the controller keeps a digest of each policy map (keys and values,
  * generation masked out). The audit re-reads the maps and compares; it writes nothing
  * while they match.
+ * - Each call reads at most FW_AUDIT_BUDGET entries and resumes where the last one stopped
+ * (ControllerCursor), so its cost per period is bounded whatever the rule count: a policy
+ * of N entries is checked in full every ceil(N / FW_AUDIT_BUDGET) periods.
+ * Time: O(FW_AUDIT_BUDGET) bpf() calls per call. Space: O(1).
  * - A map that differs was changed from outside (bpftool, bpf_map_get_fd_by_id): the rules
  * are re-applied from memory as a new generation, which restores deleted and changed
  * entries, and the sweep removes injected ones. Counters are kept.
@@ -51,9 +55,24 @@
  * audit; a reload swaps it only once the new file has validated.
  */
 
+#define FW_AUDIT_BUDGET 4096 /* policy entries the audit reads per call (~7 ms of CPU) */
+
 struct ring_buffer; /* libbpf, opaque */
 
-typedef struct controller Controller;
+typedef struct controller        Controller;
+typedef struct controller_cursor ControllerCursor;
+
+/* A position in the audit's walk over the policy maps, kept between calls. */
+struct controller_cursor {
+  u8  key[32];                 /* next key to read in the current map (FwCgroupKey is the largest) */
+  u64
+    sum,                       /* digest of the entries read so far in this map */
+    n;                         /* entries read so far in this map */
+  u32 map;                     /* index into the policy maps */
+  bool
+    open,                      /* the walk of this map has begun */
+    have;                      /* key holds an entry still to read */
+};
 
 struct controller {
   Firewall* fw;                /* the loaded firewall it drives */
@@ -65,6 +84,7 @@ struct controller {
   bool dry_run;                /* parse and validate only: the rule handlers skip map writes */
   bool audit;                  /* re-applying from memory after a tamper was seen */
   u64 digest[FW_MAP_COUNT];    /* policy maps as the last apply left them */
+  ControllerCursor cursor;     /* where the audit resumes */
   volatile bool running;       /* cleared by the signal handler (main.c uses it) */
 };
 

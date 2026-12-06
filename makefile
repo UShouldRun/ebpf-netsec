@@ -41,7 +41,7 @@ GCLDFLAGS   = -Wl,--gc-sections
 DEPFLAGS    = -MMD -MP
 
 CFLAGS      = -Wall -Werror -Wpedantic -Wno-overlength-strings -O2 -g $(GCFLAGS) $(DEPFLAGS) $(INCLUDES)
-BPF_CFLAGS  = -Wall -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(DEPFLAGS) $(INCLUDES) $(BPF_EXTRA)
+BPF_CFLAGS  = -Wall -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) $(DEPFLAGS) $(INCLUDES) $(BPF_EXTRA)
 LDFLAGS     = $(GCLDFLAGS)
 LDLIBS      = $(LIBS_SYS) -lbpf -lelf -lz
 

@@ -58,31 +58,31 @@ struct {
   __type(value, FwRateCfg);
 } fw_rate_cfg SEC(".maps") __weak;
 
-/* fw_rate: per-source token bucket (layer 1).
+/* fw_rate: per-source rate state (layer 1), GCRA (see FwRateState).
  * LRU: a spoofed flood cannot fill the map permanently.
- * Per-CPU: the hot path never takes a lock; the limit is per CPU.
+ * Shared by all CPUs: updated with compare-and-swap, so a flood spread over N CPUs
+ * still gets the configured rate, not N times it.
  */
 struct {
-  __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, FW_MAX_RATE);
   __type(key, u32); /* source address, network order */
   __type(value, FwRateState);
 } fw_rate SEC(".maps") __weak;
 
-/* fw_rate6: per-source token bucket for IPv6, keyed by the source /64.
+/* fw_rate6: per-source rate state for IPv6, keyed by the source /64.
  * One host owns a whole /64, so a per-address bucket would be free to dodge. */
 struct {
-  __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, FW_MAX_RATE);
   __type(key, u64); /* first 64 bits of the source address */
   __type(value, FwRateState);
 } fw_rate6 SEC(".maps") __weak;
 
-/* fw_rate_global: one bucket for all sources together, so spoofed sources
- * (a fresh bucket each) cannot multiply the allowed rate. Per-CPU: the
- * limit is per CPU, like the per-source one. */
+/* fw_rate_global: one rate state for all sources together, so spoofed sources
+ * (a fresh state each) cannot multiply the allowed rate. Shared by all CPUs. */
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(type, BPF_MAP_TYPE_ARRAY);
   __uint(max_entries, 1);
   __type(key, u32);
   __type(value, FwRateState);
