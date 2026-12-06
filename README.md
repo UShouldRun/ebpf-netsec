@@ -286,10 +286,11 @@ receive cost. Modes: no filter, nftables (netdev ingress hook, interval set)
 and `fw`, each at 1k, 10k and 100k CIDR rules, then `fw` idle with its self-audit off and on. Output: `results.csv`,
 `summary.md` and `env.txt` under `build/bench-<time>/`.
 
-The final build on the host is kept in `results/m4-20261206-host/`. Per receive
-core, `fw` drops 2.61–2.67 Mpps against nftables' 2.04–1.94 Mpps (1.31–1.35×) at
-375–383 ns against 492–517 ns per packet (`results/m4-20261205/` is the build
-before the exploit fixes: 366–369 ns). A veth pair hands XDP an `sk_buff`
+The final build on the host is kept in `results/m4-v108/`. Per receive core,
+`fw` drops 2.51 Mpps against nftables' 1.92–2.01 Mpps (1.25–1.31×) at 398–399 ns
+against 498–522 ns per packet. The two rounds of exploit fixes cost XDP about 9%
+per packet: 366–369 ns before them (`results/m4-20261205/`), 375–383 ns after
+the first (`results/m4-20261206-host/`). A veth pair hands XDP an `sk_buff`
 anyway, so on a real NIC the gap is larger. On a 6-vCPU KVM guest
 (`results/m4-20261206/`), the final build keeps XDP flat at ~416 ns per packet from 1k to 100k
 rules while nftables grows from 568 to 737 ns (1.37–1.78×).

@@ -22,7 +22,7 @@
     runtime through maps and audits them every second. All 48 positive
     and negative enforcement cases pass at both layers, and the policy
     holds on two podman containers. On one
-    receive core the XDP layer costs 24–26% less per packet than
+    receive core the XDP layer costs 20–24% less per packet than
     nftables applying the same rules at its earliest hook on the host,
     and 27–44% less in a KVM guest, flat from 1k to 100k rules while
     nftables' cost grows, with no added latency and no loss of
@@ -398,35 +398,37 @@ the three settings of §4.1; the tables after it give the detail. Ranges
 run from 1k to 100k rules.
 
 #figure(
-  caption: [RQ1 in one table: the final build, nftables at its earliest
-  hook against `fw`'s XDP layer. On veth one receive core is saturated;
-  the NIC row compares CPU at one flood rate that neither filter found
-  hard, not maximum rates.],
+  caption: [RQ1 in one table: nftables at its earliest hook against
+  `fw`'s XDP layer; the final build on the host, v1.0.5–v1.0.6 on the
+  KVM guest. On veth one receive core is saturated; the NIC row
+  compares CPU at one flood rate that neither filter found hard, not
+  maximum rates.],
   table(
     columns: (auto, auto, auto, auto, auto, auto),
     align: (left, left, right, right, right, right),
     table.header[Setting][Measure][No filter][nftables][`fw` (XDP)][`fw` vs. nftables],
-    [Host, veth], [ns / packet], [1533], [492–517], [375–383], [24–26% less],
+    [Host, veth], [ns / packet], [1587], [498–522], [398–399], [20–24% less],
     [KVM guest, veth], [ns / packet], [1340], [568–737], [415–416], [27–44% less],
-    [Host, veth], [CPU at 1 Mpps (%)], [100], [82–83], [71], [13–14% less],
+    [Host, veth], [CPU at 1 Mpps (%)], [100], [82–84], [74], [10–11% less],
     [KVM guest, veth], [CPU at 1 Mpps (%)], [100], [85–98], [56], [33–42% less],
     [KVM guest, `virtio_net`], [CPU at 690 kpps (% of 6 vCPUs)], [25.9], [16.4], [8.5], [48% less],
   ),
 ) <tab-m4-summary>
 
 #figure(
-  caption: [Detail of the two veth runs, mean of 5 runs of 5 s. Values
-  are for 1k / 10k / 100k rules. The standard deviation is at most 5% of
-  the mean for the drop rate and 10 ns (host) or 5 ns (guest) for the
+  caption: [Detail of the two veth runs (host: final build; guest:
+  v1.0.5), mean of 5 runs of 5 s. Values are for 1k / 10k / 100k rules.
+  The standard deviation is at most 5% of the mean for the drop rate
+  and 22 ns (host nftables at 1k; 3 ns for `fw`) or 5 ns (guest) for the
   cost per packet. Every mode kept up with the fixed rates except no
-  filter at 1 Mpps, which saturated its core (0.66 Mpps on the host).],
+  filter at 1 Mpps, which saturated its core (0.63 Mpps on the host).],
   text(size: 0.85em, table(
     columns: (auto, auto, auto, auto, auto, auto),
     align: (left, left, right, right, right, right),
     table.header[Setting][Mode][Drop rate (Mpps)][ns / packet][CPU at 250k pps (%)][CPU at 1M pps (%)],
-    [Host], [no filter], [0.65], [1533], [73.8], [100.0],
-    [], [nftables], [2.04 / 1.98 / 1.94], [492 / 505 / 517], [37.5 / 37.9 / 38.3], [81.8 / 82.5 / 83.0],
-    [], [`fw` (XDP)], [2.67 / 2.67 / 2.61], [375 / 375 / 383], [34.0 / 33.7 / 34.3], [70.9 / 71.3 / 71.4],
+    [Host], [no filter], [0.63], [1587], [76.7], [100.0],
+    [], [nftables], [1.98 / 2.01 / 1.92], [506 / 498 / 522], [40.2 / 40.0 / 40.5], [82.5 / 82.3 / 83.7],
+    [], [`fw` (XDP)], [2.51 / 2.51 / 2.51], [399 / 398 / 399], [37.0 / 37.0 / 36.9], [74.1 / 74.2 / 74.1],
     [KVM guest], [no filter], [0.74], [1340], [59.1], [99.8],
     [], [nftables], [1.76 / 1.50 / 1.36], [568 / 667 / 737], [41.6 / 36.4 / 36.6], [84.7 / 91.2 / 97.7],
     [], [`fw` (XDP)], [2.16 / 2.15 / 2.16#super[a]], [416 / 416 / 415], [27.6 / 27.6 / 27.4], [56.6 / 56.6 / 56.3],
@@ -439,10 +441,10 @@ the generator, on a vCPU, could not send faster.]
 At full speed the receive core is saturated, so the drop rate is the
 rate one core sustains and the time per packet is its cost
 (@tab-m4-veth). XDP's cost does not depend on the policy: from 1k to
-100k rules it moves by 8 ns on the host, within one standard deviation,
-and not at all on the guest. nftables' grows with the policy, by 5% on
-the host (Linux 6.8) and by 30% on the guest (Linux 7.2), which is why
-the gap is wider there. Either filter is three to four times cheaper
+100k rules it moves by 1 ns on the host and on the guest. nftables'
+grows with the policy, by 3% on the host (Linux 6.8, from 506 to 522 ns,
+with 10k in between at 498) and by 30% on the guest (Linux 7.2), which
+is why the gap is wider there. Either filter is three to four times cheaper
 than letting the packets reach the stack, which is the cost a flood
 imposes without one. At 250k pps the cost per packet is higher than at
 full speed, because each poll then finds few packets and its fixed
@@ -479,7 +481,7 @@ rates of @tab-m4-veth come from veth, which understates XDP's lead.
     columns: (1fr, auto, auto, auto),
     align: (left, right, right, right),
     table.header[Metric][No filter][nftables][`fw` (XDP)],
-    [RTT of allowed traffic (µs)], [5.2], [4.6–5.0], [5.2–6.0],
+    [RTT of allowed traffic (µs)], [5.0], [4.8–5.6], [5.0–5.6],
     [Legitimate pings lost during a full-speed flood], [0%], [0%], [0%],
     [Drop-log events lost], [–], [–], [0],
     [CIDR map memory at 1k / 10k / 100k rules], [–], [not measured], [52 KB / 520 KB / 5.2 MB],
@@ -490,7 +492,7 @@ rates of @tab-m4-veth come from veth, which understates XDP's lead.
 ) <tab-m4-other>
 
 Neither filter adds latency measurable with `ping`: all round-trip
-times are 4.6–6.0 µs on the host and 5 µs on the guest, within the
+times are 4.8–5.6 µs on the host and 5 µs on the guest, within the
 run-to-run spread. Neither dropped legitimate traffic during a flood.
 The CIDR map costs 52 bytes per rule on Linux 6.8 and 36 on Linux 7.2,
 linear in the rule count; the two kernels account map memory
@@ -501,8 +503,8 @@ two `bpf()` calls per entry (next key and lookup). In v1.0.7 it read
 every policy entry every second: without traffic, `fw` used 0.03% of a
 core with the audit off and 0.26% / 1.8% / 18.0% with it on at 1k /
 10k / 100k rules (@tab-m4-other, standard deviation under 3%), about
-1.8 µs per entry. At 100k rules that was more than XDP saves over
-nftables at 1 Mpps (11.6 points of the receive core), so the audit
+1.8 µs per entry. At 100k rules that was more than XDP saved over
+nftables at 1 Mpps in that build (11.6 points of the receive core), so the audit
 cancelled the CPU advantage of RQ1 below about 1.3 Mpps, and it
 blocked the controller's event loop for 180 ms each second. The final
 build reads at most 4096 entries a period and resumes there the next
@@ -521,37 +523,44 @@ covers an attacker who already holds more than the firewall.
     columns: (auto, auto, auto, auto),
     align: (left, right, right, right),
     table.header[Operation][1k rules][10k rules][100k rules],
-    [`fw`: load the rule set], [4.8 / 20#super[b]], [50 / 53], [549 / 566],
-    [nftables: load the rule set], [12 / 7], [60 / 46], [732 / 518],
-    [`fw`: add one rule (full reload)], [5.7 / 6.6], [60 / 62], [619 / 668],
-    [nftables: add one element], [6.3 / 5.6], [24 / 23], [534 / 331],
+    [`fw`: load the rule set], [4.8 / 20#super[b]], [49 / 53], [547 / 566],
+    [nftables: load the rule set], [11 / 7], [58 / 46], [738 / 518],
+    [`fw`: add one rule (full reload)], [7.3 / 6.6], [61 / 62], [660 / 668],
+    [nftables: add one element], [6.6 / 5.6], [24 / 23], [506 / 331],
   ),
 ) <tab-m4-update>
 
 #text(size: 0.85em)[#super[b] One run took 79 ms; the median is 5.6 ms.]
 
-`fw` loads a rule set 1.2–2.5× faster than `nft` on the host, about
+`fw` loads a rule set 1.2–2.3× faster than `nft` on the host, about
 5.5 µs per rule; on the guest nftables loaded 10k and 100k rules 9–15%
 faster (@tab-m4-update). Adding one rule is a full reload in `fw`, so
 it grows with the policy, while nftables adds the element
-incrementally and is faster from 10k rules on in both settings. A full
+incrementally and is faster at every size on the host and from 10k
+rules on the guest. A full
 reload of 100k rules stays under the 1 s target of Assignment \#1 on
 both, but took 1.5 s on a 2-vCPU guest; an incremental update would
 make adding a rule independent of the rule count.
 
-*What the exploit fixes cost.* The same benchmark on the host, on the
-build before the fixes of §5.4 (`results/m4-20261205/`), gave XDP
-366–369 ns per packet: the fixes, one branch on the address family and
-one array lookup for the global rate limit, cost 2–5%, an upper bound,
-since nftables measured 4–7% slower in the second run too. Loading
+*What the exploit fixes cost.* The fixes of §5.4 came in two rounds,
+and the host benchmark ran after each. Before the first, XDP took
+366–369 ns per packet (`results/m4-20261205/`); after it (v1.0.7:
+IPv6, the global rate limit), 375–383 ns (`results/m4-20261206-host/`),
+2–5% more, an upper bound, since nftables measured 4–7% slower in that
+run too. After the second (v1.0.8: VLAN, shared rate buckets, link
+pinning), 398–399 ns (`results/m4-v108/`), another 4–6%. The
+instructions an untagged IPv4 packet runs to a CIDR drop are the same
+in v1.0.7 and v1.0.8, but the program doubled in size (641 to 1383
+instructions, the parsers inlined again for tagged frames), and no
+filter measured 3.5% slower in that run as well; we did not separate
+the two. In all, the fixes cost XDP about 9% per packet, and it still
+costs 20–24% less than nftables. Loading
 rules became about 55% slower (346 → 549 ms at 100k): a load now
 validates the whole file before touching a map, then sweeps out the
 previous generation and takes the digests the audit compares against,
 and each step walks every entry. That is the price of an atomic reload
-and of tamper detection. The veth and NIC tables were measured on
-v1.0.7; the fixes of v1.0.8 (§5.4: VLAN parsing, shared rate buckets,
-link pinning) add one comparison to the path an untagged IPv4 packet
-takes to a CIDR drop, and the audit figures above are v1.0.8's.
+and of tamper detection. The guest and NIC tables were measured on
+v1.0.5–v1.0.6, before the second round.
 
 == Least privilege (M5, RQ2)
 
@@ -925,8 +934,9 @@ sudo bench/run.sh                    # M4 on veth: results.csv, summary.md, env.
 sudo bench/nic.sh <if> <src> <peer>  # M4 on a NIC, under an external flood
 ```
 
-The benchmark runs reported here are kept in `results/m4-20261206-host/`
-(final build, host), `results/audit-20261206/` and `results/audit-v108/`
+The benchmark runs reported here are kept in `results/m4-v108/`
+(final build, host), `results/m4-20261206-host/` (host, v1.0.7),
+`results/audit-20261206/` and `results/audit-v108/`
 (self-audit cost before and after its budget, host), `results/m4-20261205/` (host, build before the
 exploit fixes) and `results/m4-20261206/` (final build, KVM guest), each with
 raw measurements, summary and environment; the NIC run is in
@@ -976,7 +986,7 @@ involved.
 
 = Conclusion
 
-*RQ1.* On one core, dropping at XDP costs 24–26% less per packet than
+*RQ1.* On one core, dropping at XDP costs 20–24% less per packet than
 nftables at its earliest hook on the host and 27–44% less on the KVM
 guest; the advantage grows with the policy, because nftables' cost
 grows with it and the LPM-trie lookup's does not. On a real NIC, where
