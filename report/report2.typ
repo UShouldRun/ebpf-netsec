@@ -26,7 +26,7 @@
     for nftables applying the same rules at its earliest hook (1.24–1.35×,
     widening from 1k to 100k rules) at 366–369 ns against 458–496 ns per
     packet, with no added latency and no loss of legitimate traffic; on a
-    `virtio_net` NIC the same flood costs 44% less CPU with XDP. Ten
+    `virtio_net` NIC the same flood costs 48% less CPU with XDP. Ten
     attacks on the firewall itself (IPv6 evasion, UDP `sendto()`,
     spoofed-source floods, map tamper, a startup window) were all open on
     the first complete build and all closed on the final one. The
@@ -413,24 +413,28 @@ every rate and rule count, 12–14% less at 1 Mpps. The cost per packet
 at 250k pps (about 1.3 µs) is higher than at full speed because each
 poll then finds few packets, so its fixed overhead is shared by fewer.
 
-On a real NIC (@tab-m4-nic), under one `hping3` flood on the KVM
-guest's `virtio_net`, both filters dropped every packet, and native XDP
-did it with 44% less CPU than nftables and less than half its softirq
-time, a wider gap than on veth, as §4.1 predicted. One `hping3` process
-offered only 240 kpps, so neither filter was saturated: the table
-compares CPU at one rate, not maximum rates.
+On a real NIC (@tab-m4-nic), under three `hping3` floods (about
+690 kpps) on the KVM guest's `virtio_net`, both filters dropped every
+packet, and native XDP did it with 48% less CPU than nftables and 41%
+of its softirq time, a wider gap than on veth, as §4.1 predicted.
+Without a filter the stack's work during the flood also doubled the
+round-trip time of the pings (250 µs against 108–114 µs) and lost
+0.5% of them in one run. The floods did not saturate either filter, so
+the table compares CPU at one rate, not maximum rates. An earlier run
+on the build before the exploit fixes, with one flood (240 kpps) and 2
+vCPUs, gave the same picture: 44% less CPU.
 
 #figure(
-  caption: [The same comparison on a `virtio_net` NIC (KVM guest, 2
-  vCPUs), mean of 3 runs of 10 s (spread under 1 point of CPU). CPU is a
-  share of both vCPUs; the last column divides busy CPU time by
-  packets.],
+  caption: [The same comparison on a `virtio_net` NIC (KVM guest, 6
+  vCPUs, final build), mean of 3 runs of 10 s (spread under 1 point of
+  CPU). CPU is a share of all six vCPUs; the last column divides busy
+  CPU time by packets.],
   table(
     columns: (auto, auto, auto, auto, auto, auto),
     table.header[Mode][Offered (kpps)][CPU busy (%)][Softirq (%)][RTT (ms)][CPU per packet (µs)],
-    [no filter],         [241.2], [36.6], [33.2], [0.043], [3.0],
-    [nftables],          [239.7], [21.2], [16.9], [0.042], [1.8],
-    [`fw` (native XDP)], [242.1], [11.9], [7.7],  [0.049], [1.0],
+    [no filter],         [698.1], [25.9], [25.2], [0.250], [2.2],
+    [nftables],          [690.9], [16.4], [14.3], [0.114], [1.4],
+    [`fw` (native XDP)], [683.2], [8.5],  [5.8],  [0.108], [0.75],
   ),
 ) <tab-m4-nic>
 
@@ -449,8 +453,7 @@ compares CPU at one rate, not maximum rates.
 
 Neither filter adds latency measurable with `ping` (all round-trip
 times are 4–5 µs, within one microsecond of each other), and neither
-dropped any legitimate traffic during a flood (on the NIC, RTTs were
-37–53 µs for all three modes). The CIDR map costs 52 bytes per rule on
+dropped any legitimate traffic during a flood. The CIDR map costs 52 bytes per rule on
 Linux 6.8 and 36 on Linux 7.2, linear in the rule count; the two
 kernels account map memory differently.
 
@@ -798,7 +801,8 @@ sudo bench/nic.sh <if> <src> <peer>  # M4 on a NIC, under an external flood
 
 The benchmark runs reported here are kept in `results/m4-20261205/`
 (host) and `results/m4-20261206/` (final build, KVM guest), each with
-raw measurements, summary and environment.
+raw measurements, summary and environment; the NIC run is in
+`results/nic-20261206/`.
 
 `vm/run.sh` is the M6 check that the README is enough: it boots the
 official Ubuntu 24.04 cloud image, hands it the committed tree
@@ -843,7 +847,7 @@ involved.
 *RQ1.* On one core, dropping at XDP costs 24–35% less than nftables at
 its earliest hook, the advantage grows with the policy because the
 LPM-trie lookup does not; on a real NIC, where XDP runs before the
-packet buffer exists, the same flood cost 44% less CPU. Neither adds
+packet buffer exists, the same flood cost 48% less CPU. Neither adds
 latency or drops legitimate traffic. The cgroup layer enforces workload
 policy that no packet field expresses, on real containers, as long as
 every socket call that can reach a network is hooked and the workload

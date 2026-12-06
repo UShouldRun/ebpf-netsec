@@ -294,6 +294,10 @@ RTT and loss to the generator, drop-log loss. Then load/reload time and
 map memory for 1k, 10k and 100k CIDR rules. Stop the flood when the
 second table starts.
 
+Result (`results/nic-20261206/`, 6-vCPU KVM guest, three floods, ~690 kpps): both
+filters drop everything; XDP uses 8.5% CPU against nftables' 16.4% (48% less) and
+no filter's 25.9%.
+
 ### Reproducibility on a fresh VM (M6)
 
 ```sh
