@@ -343,7 +343,7 @@ if [[ ! -x "$fw" ]]; then
   exit 1
 fi
 
-for tool in nft bpftool python3 ping; do
+for tool in nft bpftool python3 ping ethtool; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "missing $tool" >&2
     exit 1

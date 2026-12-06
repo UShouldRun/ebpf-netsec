@@ -246,7 +246,7 @@ the privilege and tamper tests; two VM setups ran the rest
   table(
     columns: (auto, 1fr),
     table.header[Environment][Setting and use],
-    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs, 3.8 GiB; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, M4 on a NIC, a privilege check.],
+    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs (6 for the veth benchmark), 3.8 GiB, on an AMD Ryzen 7 6800H host; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, containers, M5 and M4 on the final build.],
     [VirtualBox], [two Fedora VMs on an internal network. Exploit suite (on veth, native XDP) and containers (generic XDP).],
   ),
 ) <tab-env-vms>
@@ -341,7 +341,9 @@ guest and on VirtualBox.
 
 On real containers (@tab-containers) the hooks attach to
 `machine.slice` and the rule names the fetcher's scope, read from the
-container's `/proc/<pid>/cgroup`. All 13 checks passed. The deny log
+container's `/proc/<pid>/cgroup`. All 13 checks passed, in generic XDP
+mode on VirtualBox and, with the final build, in native mode on the
+KVM guest. The deny log
 showed a cgroup id one level below the scope the rule names, the
 sub-cgroup podman gives `exec`: without the ancestor walk of §3.2 the
 allowed container would have been denied too.
@@ -467,7 +469,7 @@ kernels account map memory differently.
   ),
 ) <tab-m4-update>
 
-`fw` loads a rule set 1.8–3.4× faster than `nft` (@tab-m4-update),
+On the host, `fw` loads a rule set 1.8–3.4× faster than `nft` (@tab-m4-update),
 about 3.5 µs per rule. Adding one rule is a full reload in `fw`, so it grows
 with the policy; nftables adds the element incrementally, yet at 100k
 rules it took as long. Both stay under the 1 s target of Assignment \#1
@@ -475,13 +477,45 @@ on this host; on the 2-vCPU KVM guest a full reload of 100k rules took
 1.5 s, past it. An incremental update would make adding a rule
 independent of the rule count.
 
-#note-box(label: "Which build was measured")[
-  The veth tables were measured on the build before the exploit fixes
-  of §5.4. On the IPv4 path those fixes add one branch on the address
-  family and one array lookup for the global rate limit.
-  #todo[Re-run `bench/run.sh` on the final build and replace the veth
-  tables.]
-]
+The tables above were measured on the host, on the build before the
+exploit fixes of §5.4, which add to the IPv4 path one branch on the
+address family and one array lookup for the global rate limit. We
+re-ran `bench/run.sh` with the final build on the KVM guest, with 6
+vCPUs so that the generator and the receive thread keep their own CPUs
+(@tab-m4-final). Absolute numbers are not comparable with the host's,
+since they include virtualization, but every comparison between modes
+is.
+
+#figure(
+  caption: [The final build on the 6-vCPU KVM guest (Linux 7.2), same
+  harness, mean of 5 runs (standard deviation under 1% for ns per
+  packet). Values are for 1k / 10k / 100k rules.],
+  table(
+    columns: (auto, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    table.header[Mode][Drop rate (Mpps)][ns / packet][CPU at 250k pps (%)][CPU at 1M pps (%)],
+    [no filter],  [0.74], [1340], [59.1], [99.8],
+    [nftables],   [1.76 / 1.50 / 1.36], [568 / 667 / 737], [41.6 / 36.4 / 36.6], [84.7 / 91.2 / 97.7],
+    [`fw` (XDP)], [2.16 / 2.15 / 2.16], [416 / 416 / 415], [27.6 / 27.6 / 27.4], [56.6 / 56.6 / 56.3],
+  ),
+) <tab-m4-final>
+
+The final build keeps every conclusion of the host run, and the gap is
+wider: XDP's cost stays at 415–416 ns from 1k to 100k rules, while
+nftables' grows by 30% (568 → 737 ns), so XDP is 1.37–1.78× cheaper
+per packet, and at 1 Mpps it needs 56% of the receive core against
+nftables' 85–98%. XDP did not saturate its core at full speed (90%
+busy): the generator, on a vCPU, could not send faster, so 2.16 Mpps is
+a lower bound. No legitimate ping was lost, RTTs stayed at 5 µs, no
+drop-log event was lost, and the CIDR map took 36 bytes per rule.
+
+One result does not carry over. On the guest, nftables loaded rule
+sets faster than `fw` (7 / 46 / 518 ms against 20 / 53 / 566 ms; `fw`'s
+1k mean includes one 79 ms outlier, its median is 5.6 ms) and added
+one element in 331 ms at 100k rules, against `fw`'s full reload in
+668 ms. Load time depends on the kernel and the machine, the cost per
+packet does not. Even so, with 6 vCPUs a full reload of 100k rules
+stays under the 1 s target.
 
 == Least privilege (M5, RQ2)
 
@@ -762,8 +796,9 @@ sudo bench/run.sh                    # M4 on veth: results.csv, summary.md, env.
 sudo bench/nic.sh <if> <src> <peer>  # M4 on a NIC, under an external flood
 ```
 
-The benchmark run reported here is kept in `results/m4-20261205/`
-(raw measurements, summary and environment).
+The benchmark runs reported here are kept in `results/m4-20261205/`
+(host) and `results/m4-20261206/` (final build, KVM guest), each with
+raw measurements, summary and environment.
 
 `vm/run.sh` is the M6 check that the README is enough: it boots the
 official Ubuntu 24.04 cloud image, hands it the committed tree

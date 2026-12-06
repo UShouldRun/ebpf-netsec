@@ -274,6 +274,9 @@ The run used in the report is kept in `results/m4-20261205/`. Per receive
 core, `fw` drops 2.71–2.73 Mpps against nftables' 2.19–2.02 Mpps (1.24–1.35×,
 widening with the rule count) at ~366 ns against 458–496 ns per packet. A veth
 pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
+That run predates the exploit fixes; the final build, re-run on a 6-vCPU KVM guest
+(`results/m4-20261206/`), keeps XDP flat at ~416 ns per packet from 1k to 100k
+rules while nftables grows from 568 to 737 ns (1.37–1.78×).
 
 On a real NIC, `bench/nic.sh` repeats the comparison with an external flood.
 Native XDP needs a NIC that supports it (`virtio_net` under QEMU/KVM; not
