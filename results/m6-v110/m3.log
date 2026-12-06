@@ -1,0 +1,57 @@
+fw: xdp on fwt0 (native mode), layer 2 on, audit on, pinned (survives a crash)
+layer 1 (xdp), IPv4
+  ok    ping from allowed source passes
+  ok    ping from blocked CIDR is dropped
+  ok    tcp from blocked CIDR is dropped
+  ok    tcp to denied port is dropped
+  ok    tcp to other port passes
+layer 1 (xdp), IPv6
+  ok    ping6 from allowed source passes
+  ok    ping6 from blocked CIDR is dropped
+  ok    tcp6 to denied port is dropped
+  ok    tcp6 to other port passes
+  ok    port rule sees through 3 ext headers
+  ok    7 ext headers dropped as evasive
+layer 2 (cgroup)
+  ok    allow-listed cgroup connects (port)
+  ok    other cgroup is denied (port)
+  ok    denied via v4-mapped IPv6 too
+  ok    denied over native IPv6
+  ok    allowed over native IPv6
+  ok    unguarded port stays open
+  ok    guarded port on other network open
+  ok    allow-listed cgroup reaches network
+  ok    other cgroup denied whole network
+  ok      ...on every port of it
+  ok    udp sendto() without connect denied
+  ok    udp sendto() from allowed cgroup ok
+  ok    host port bind is denied (v4)
+  ok    host port bind is denied (v6)
+  ok    other port bind is allowed
+  ok    udp bind on a tcp rule is allowed
+counters and log
+  ok    rule 0 counted
+  ok    rule 1 counted
+  ok    rule 2 counted
+  ok    rule 3 counted
+  ok    rule 4 counted
+  ok    rule 5 counted
+  ok    rule 6 counted
+  ok    rule 7 counted
+  ok    connect deny logged
+  ok    bind deny logged
+reload
+  ok    reload reports ok
+  ok    removed CIDR rule stops dropping
+  ok    removed CIDR6 rule stops dropping
+  ok    kept port rule still drops
+  ok    removed connect rule stops denying
+  ok    removed bind rule stops denying
+  ok    rate limit drops a 500 pps flood (got 51/200)
+  ok    rate limit applies to IPv6 (got 52/200)
+  ok    bad file is rejected
+  ok    old policy survives a bad file
+  ok    fw is still running
+
+48 passed, 0 failed
+logs kept in /tmp/tmp.SgK6zUus57

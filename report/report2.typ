@@ -271,7 +271,7 @@ the privilege and tamper tests; two VM setups ran the rest
   table(
     columns: (auto, 1fr),
     table.header[Environment][Setting and use],
-    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs (6 for the veth benchmark), 3.8 GiB, on an AMD Ryzen 7 6800H host; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, containers, M5 and M4 on the final build.],
+    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs (6 for the veth benchmark), 3.8 GiB, on an AMD Ryzen 7 6800H host; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, containers, M5 and M4 on v1.0.4–v1.0.6, before the fixes of v1.0.8.],
     [VirtualBox], [two Fedora VMs on an internal network. Exploit suite (on veth, native XDP) and containers (generic XDP).],
   ),
 ) <tab-env-vms>
@@ -462,7 +462,7 @@ generator able to saturate them was beyond our host. The maximum drop
 rates of @tab-m4-veth come from veth, which understates XDP's lead.
 
 #figure(
-  caption: [The NIC comparison (KVM guest, 6 vCPUs, final build), mean
+  caption: [The NIC comparison (KVM guest, 6 vCPUs, v1.0.6), mean
   of 3 runs of 10 s (spread under 1 point of CPU). CPU is a share of all
   six vCPUs; the last column divides busy CPU time by packets.],
   table(
@@ -949,12 +949,14 @@ lists, then builds and runs M3, M5 and one benchmark run, and returns a
 log and exit status per step. Writing it already exposed one README gap:
 on Ubuntu, `bpftool` needs `linux-tools-common` and
 `linux-tools-$(uname -r)`, which were not listed.
-We ran it on the final source tree, on a 6-vCPU guest (results in
-`results/m6-20261206/`). The README was enough: on Ubuntu 24.04.5,
-Linux 6.8, clang 18.1, libbpf 1.3 and bpftool 7.4, every step exited 0
-(@tab-m6). The first run did not pass. M5 found that on Linux 6.8 the
-cgroup programs no longer loaded with `CAP_BPF` + `CAP_NET_ADMIN` (§6),
-a fault no run on our own, newer kernels could have shown.
+We ran it on the final source tree, v1.0.10 (commit `6142b3f`), on a
+6-vCPU guest (results in `results/m6-v110/`). The README was enough: on
+Ubuntu 24.04.5, Linux 6.8, clang 18.1, libbpf 1.3 and bpftool 7.4,
+every step exited 0 (@tab-m6). The first run, on v1.0.3, did not pass.
+M5 found that on Linux 6.8 the cgroup programs no longer loaded with
+`CAP_BPF` + `CAP_NET_ADMIN` (§6), a fault no run on our own, newer
+kernels could have shown; the v1.0.4 re-run that confirmed the fix is
+in `results/m6-20261206/`.
 
 #figure(
   caption: [M6 on a fresh Ubuntu 24.04 VM, built from the README alone.],
@@ -963,8 +965,8 @@ a fault no run on our own, newer kernels could have shown.
     table.header[Step][Result],
     [install, build], [packages listed in the README; `make` without warnings],
     [M3 (`tests/run.sh`)], [48 passed, 0 failed],
-    [M5 (`tests/privs.sh`)], [39 passed, 0 failed (first run: 15 of 18 audit checks, before the fix of §6)],
-    [M4 (one 2 s run)], [ns per packet: no filter 1502, nftables 561–604, `fw` 504–505 at 1k–100k rules],
+    [M5 (`tests/privs.sh`)], [38 passed, 0 failed (first run, v1.0.3: 15 of 18 audit checks, before the fix of §6)],
+    [M4 (one 2 s run)], [ns per packet: no filter 1501, nftables 564–604, `fw` 504–505 at 1k–100k rules],
   ),
 ) <tab-m6>
 

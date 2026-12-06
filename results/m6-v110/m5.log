@@ -1,0 +1,63 @@
+audit: root, all capabilities
+        effective capabilities: cap_chown,cap_dac_override,cap_dac_read_search,cap_fowner,cap_fsetid,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_linux_immutable,cap_net_bind_service,cap_net_broadcast,cap_net_admin,cap_net_raw,cap_ipc_lock,cap_ipc_owner,cap_sys_module,cap_sys_rawio,cap_sys_chroot,cap_sys_ptrace,cap_sys_pacct,cap_sys_admin,cap_sys_boot,cap_sys_nice,cap_sys_resource,cap_sys_time,cap_sys_tty_config,cap_mknod,cap_lease,cap_audit_write,cap_audit_control,cap_setfcap,cap_mac_override,cap_mac_admin,cap_syslog,cap_wake_alarm,cap_block_suspend,cap_audit_read,cap_perfmon,cap_bpf,cap_checkpoint_restore
+  ok    layer 1 drops the blocked source
+  ok    layer 1 passes the other source
+  ok    layer 2 denies the other cgroup
+  ok    layer 2 allows the listed cgroup
+audit: root, CAP_BPF + CAP_NET_ADMIN
+        effective capabilities: cap_net_admin,cap_bpf
+  ok    holds exactly cap_net_admin,cap_bpf
+  ok    layer 1 drops the blocked source
+  ok    layer 1 passes the other source
+  ok    layer 2 denies the other cgroup
+  ok    layer 2 allows the listed cgroup
+audit: nobody, CAP_BPF + CAP_NET_ADMIN
+        effective capabilities: cap_net_admin,cap_bpf
+  ok    holds exactly cap_net_admin,cap_bpf
+  ok    layer 1 drops the blocked source
+  ok    layer 1 passes the other source
+  ok    layer 2 denies the other cgroup
+  ok    layer 2 allows the listed cgroup
+audit: root, CAP_SYS_ADMIN only
+        effective capabilities: cap_sys_admin
+  ok    holds exactly cap_sys_admin
+  ok    layer 1 drops the blocked source
+  ok    layer 1 passes the other source
+  ok    layer 2 denies the other cgroup
+  ok    layer 2 allows the listed cgroup
+audit: root, CAP_NET_ADMIN only
+  ok    refused at load
+  ok    fw says permission denied
+audit: root, CAP_BPF only
+  ok    refused at load
+  ok    fw says permission denied
+audit: nobody, no capabilities
+  ok    refused at load
+  ok    fw says permission denied
+tamper: fw pinned at /sys/fs/bpf/fwpriv, running with CAP_BPF + CAP_NET_ADMIN, self-audit off
+  ok    fw_cidr is not pinned
+  ok    the XDP link is pinned
+  ok    blocked source in the map
+  ok    blocked source dropped before tampering
+tamper: nobody, no capabilities, map by id
+  ok    rule still in the map
+        bpftool: Error: get map by id (81): Operation not permitted
+tamper: nobody, CAP_BPF, map by id
+  ok    rule still in the map
+        bpftool: Error: get map by id (81): Operation not permitted
+tamper: root, CAP_BPF only, map by id
+  ok    rule still in the map
+        bpftool: Error: get map by id (81): Operation not permitted
+tamper: root, all capabilities, map by id
+  ok    rule deleted from the map
+  ok    blocked source now gets through
+  ok    reload puts the rule back
+  ok    blocked source dropped again
+tamper: nobody, CAP_BPF, XDP link by pin
+  ok    blocked source still dropped
+        bpftool: Error: bpf obj get (/sys/fs/bpf/fwpriv): directory not in bpf file system (bpffs)
+tamper: root, CAP_BPF only, XDP link by pin
+  ok    blocked source now gets through
+
+38 passed, 0 failed
+logs kept in /tmp/tmp.f9R6PhDLNI
