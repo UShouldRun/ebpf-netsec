@@ -261,21 +261,22 @@ case runs `fw` with `-t 0`, so it measures who *can* tamper, not the repair.
 
 ```sh
 sudo bench/run.sh            # ~15 min; -r runs, -d secs, -n "sizes", -h for all options
+sudo bench/run.sh -a         # ~4 min: only fw's own CPU with the 1 s self-audit off and on
 ```
 
 Needs `nft`, `bpftool`, `ethtool` and the `pktgen` module. `pktgen` floods
 60-byte UDP from a blocked source over a veth pair; the receive path runs in a
 threaded-NAPI kthread pinned to its own CPU, and its exact run time is the
 receive cost. Modes: no filter, nftables (netdev ingress hook, interval set)
-and `fw`, each at 1k, 10k and 100k CIDR rules. Output: `results.csv`,
+and `fw`, each at 1k, 10k and 100k CIDR rules, then `fw` idle with its self-audit off and on. Output: `results.csv`,
 `summary.md` and `env.txt` under `build/bench-<time>/`.
 
-The run used in the report is kept in `results/m4-20261205/`. Per receive
-core, `fw` drops 2.71–2.73 Mpps against nftables' 2.19–2.02 Mpps (1.24–1.35×,
-widening with the rule count) at ~366 ns against 458–496 ns per packet. A veth
-pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
-That run predates the exploit fixes; the final build, re-run on a 6-vCPU KVM guest
-(`results/m4-20261206/`), keeps XDP flat at ~416 ns per packet from 1k to 100k
+The final build on the host is kept in `results/m4-20261206-host/`. Per receive
+core, `fw` drops 2.61–2.67 Mpps against nftables' 2.04–1.94 Mpps (1.31–1.35×) at
+375–383 ns against 492–517 ns per packet (`results/m4-20261205/` is the build
+before the exploit fixes: 366–369 ns). A veth pair hands XDP an `sk_buff`
+anyway, so on a real NIC the gap is larger. On a 6-vCPU KVM guest
+(`results/m4-20261206/`), the final build keeps XDP flat at ~416 ns per packet from 1k to 100k
 rules while nftables grows from 568 to 737 ns (1.37–1.78×).
 
 On a real NIC, `bench/nic.sh` repeats the comparison with an external flood.
@@ -334,6 +335,7 @@ Found by code review after the test suites passed; the exploits of
 | 4 | Rate limit per source and per CPU: spoofed sources get a fresh burst each | fixed for spoofing with `rate-global` (exploit 3); still per CPU |
 | 5 | Fails open: without `-p`, every program detaches when `fw` exits or crashes | open |
 | 6 | Map tamper by a root-uid process with `CAP_BPF` through the pinned maps | detected and repaired within one audit period (exploit 4), not prevented |
+| 7 | The 1 s self-audit reads every policy entry each period: ~1.8 µs per entry, 18% of a core at 100k rules (`bench/run.sh -a`) | open: batched reads (`BPF_MAP_LOOKUP_BATCH`) or a period that grows with the rule count |
 
 ## More on eBPF
 

@@ -11,12 +11,14 @@
 #            interval set), xdp (fw, layer 1 only).
 #   metrics: drop rate per receive core, CPU ns per packet, receive CPU at fixed rates,
 #            legitimate loss during a flood, ping RTT, rule load and update time, CIDR map
-#            memory, drop-log loss; per rule-set size.
+#            memory, drop-log loss, fw's own CPU with the self-audit off and on; per
+#            rule-set size.
 #
 #   netns "fwb" (10.202.0.2 good, 10.202.0.3 bad) --veth--> fwb0 (10.202.0.1, filter)
 #
-# usage: sudo bench/run.sh [-g] [-r runs] [-d secs] [-c cpu] [-C cpu] [-n "sizes"] [-p "rates"] [-o dir]
-#   -g  generic XDP          -r  repetitions (5)       -d  seconds per measurement (5)
+# usage: sudo bench/run.sh [-g] [-a] [-r runs] [-d secs] [-c cpu] [-C cpu] [-n "sizes"] [-p "rates"] [-o dir]
+#   -g  generic XDP          -a  only fw's own CPU, self-audit off and on (no flood, no nftables)
+#   -r  repetitions (5)      -d  seconds per measurement (5)
 #   -c  pktgen CPU (2)       -C  receive CPU (4)       -n  rule-set sizes ("1000 10000 100000")
 #   -p  fixed rates for CPU, pps ("250000 1000000")   -o  output dir (build/bench-<time>)
 #
@@ -38,6 +40,7 @@ bad=10.202.0.3
 update_ip=203.0.113.1 # TEST-NET-3: outside every generated rule set
 
 gflag=()
+audit_only=false
 runs=5
 dur=5
 cpu=2
@@ -53,6 +56,7 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -g) gflag=( -g ); shift ;;
+    -a) audit_only=true; shift ;;
     -r) runs="$2"; shift 2 ;;
     -d) dur="$2"; shift 2 ;;
     -c) cpu="$2"; shift 2 ;;
@@ -161,6 +165,12 @@ rx_runtime() { # ns the receive threads have run
   "${probe[@]}" runtime "${pids[@]}"
 }
 
+fw_runtime() { # ns fw's threads have run
+  local pids
+  mapfile -t pids < <(ls "/proc/$fw_pid/task")
+  "${probe[@]}" runtime "${pids[@]}"
+}
+
 # ================# FILTERS #================
 
 dropped() { # mode → packets the filter has dropped (none: packets that reached UDP)
@@ -171,11 +181,11 @@ dropped() { # mode → packets the filter has dropped (none: packets that reache
   esac
 }
 
-start_xdp() { # rules-file size → starts fw, records its start-up
-  log="$out/fw-$2.err"
-  local t0 t1
+start_xdp() { # rules-file size [audit secs] → starts fw, records its start-up
+  local audit="${3:-0}" t0 t1
+  log="$out/fw-$2-t$audit.err"
   t0=$(now_ns)
-  "$fw" -i "$host_if" -r "$1" -n $(( $2 + 64 )) -t 0 "${gflag[@]}" > "${log%.err}.out" 2> "$log" & # -t 0: no self-audit
+  "$fw" -i "$host_if" -r "$1" -n $(( $2 + 64 )) -t "$audit" "${gflag[@]}" > "${log%.err}.out" 2> "$log" &
   fw_pid=$!
 
   if ! wait_for "$log" 'rules loaded' 1 120; then
@@ -185,6 +195,10 @@ start_xdp() { # rules-file size → starts fw, records its start-up
   fi
 
   t1=$(now_ns)
+  if [[ "$audit" -ne 0 ]]; then
+    return 0 # start-up is measured with the audit off, as in every other measurement
+  fi
+
   record xdp "$2" start_ms "$run" "$(( (t1 - t0) / 1000000 ))" ms
   record xdp "$2" load_ms "$run" "$(sed -n 's/.*rules loaded in \([0-9.]*\) ms.*/\1/p' "$log")" ms
   record xdp "$2" map_bytes "$run" \
@@ -311,6 +325,17 @@ measure_update() { # mode rules rules-file: time to add one rule to a running fi
   record xdp "$2" update_ms "$run" "$(sed -n 's/.*reload: ok .* in \([0-9.]*\) ms.*/\1/p' "$log" | tail -1)" ms
 }
 
+measure_fw_cpu() { # rules metric: fw's own CPU over one window with no traffic (% of one core)
+  local r0 r1 t0 t1
+
+  r0=$(fw_runtime); t0=$(now_ns)
+  sleep "$dur"
+  r1=$(fw_runtime); t1=$(now_ns)
+
+  record xdp "$1" "$2" "$run" \
+    "$(awk -v r=$(( r1 - r0 )) -v t=$(( t1 - t0 )) 'BEGIN { printf "%.3f", 100 * r / t }')" %
+}
+
 measure_log_loss() { # rules: events the ring buffer could not take, over this fw's life
   local n
   n=$(count "${log%.err}.out" 'drop log:')
@@ -396,34 +421,51 @@ done
 # ================# RUNS #================
 
 for (( run = 1; run <= runs; run++ )); do
-  echo "run $run/$runs: no filter"
-  measure_latency none 0
-  measure_flood none 0
-  measure_cpu none 0
+  if [[ "$audit_only" == false ]]; then
+    echo "run $run/$runs: no filter"
+    measure_latency none 0
+    measure_flood none 0
+    measure_cpu none 0
+  fi
 
   for n in ${sizes// /$'\n'}; do
-    echo "run $run/$runs: nftables, $n rules"
-    start_nft "$out/rules-$n.nft" "$n"
-    measure_latency nft "$n"
-    measure_flood nft "$n"
-    measure_cpu nft "$n"
-    measure_update nft "$n" ""
-    stop_nft
-
-    echo "run $run/$runs: xdp, $n rules"
     cp "$out/rules-$n.conf" "$out/live.conf"
-    start_xdp "$out/live.conf" "$n"
-    measure_latency xdp "$n"
-    measure_flood xdp "$n"
-    measure_cpu xdp "$n"
-    measure_update xdp "$n" "$out/live.conf"
-    measure_log_loss "$n"
+
+    if [[ "$audit_only" == false ]]; then
+      echo "run $run/$runs: nftables, $n rules"
+      start_nft "$out/rules-$n.nft" "$n"
+      measure_latency nft "$n"
+      measure_flood nft "$n"
+      measure_cpu nft "$n"
+      measure_update nft "$n" ""
+      stop_nft
+
+      echo "run $run/$runs: xdp, $n rules"
+      start_xdp "$out/live.conf" "$n"
+      measure_latency xdp "$n"
+      measure_flood xdp "$n"
+      measure_cpu xdp "$n"
+      measure_update xdp "$n" "$out/live.conf"
+      measure_log_loss "$n"
+      stop_xdp
+      cp "$out/rules-$n.conf" "$out/live.conf" # the update test appended a rule
+    fi
+
+    # The 1 s self-audit walks every policy map: its cost grows with the rule count. No
+    # traffic, so the difference between the two windows is the audit alone.
+    echo "run $run/$runs: xdp, $n rules, fw's own CPU with the audit off and on"
+    start_xdp "$out/live.conf" "$n" 0
+    measure_fw_cpu "$n" fw_cpu_pct_audit_off
+    stop_xdp
+    start_xdp "$out/live.conf" "$n" 1
+    sleep 1 # skip the start-up: the first pass runs one period after the load
+    measure_fw_cpu "$n" fw_cpu_pct_audit_on
     stop_xdp
   done
 done
 
-if [[ -f "$out/fw-${sizes%% *}.err" ]]; then
-  echo "xdp mode:  $(sed -n 's/.*(\(.*\) mode).*/\1/p' "$out/fw-${sizes%% *}.err" | head -1)" >> "$out/env.txt"
+if [[ -f "$out/fw-${sizes%% *}-t0.err" ]]; then
+  echo "xdp mode:  $(sed -n 's/.*(\(.*\) mode).*/\1/p' "$out/fw-${sizes%% *}-t0.err" | head -1)" >> "$out/env.txt"
 fi
 
 python3 "$root/bench/summary.py" "$out/results.csv" | tee "$out/summary.md"
