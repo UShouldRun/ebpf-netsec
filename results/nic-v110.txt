@@ -1,0 +1,19 @@
+# bench/nic.sh enp1s0 203.0.113.7 192.168.122.1
+# KVM guest: Fedora 45, Linux 7.2.11, 6 vCPUs, virtio_net (native XDP); v1.0.10 (6142b3f)
+# flood: 3 x `hping3 --flood --udp -p 9001 -a 203.0.113.7 192.168.122.224` from the host
+mode  rep  offered_kpps  dropped_kpps  cpu_busy_%  softirq_%  rtt_avg_ms  ping_loss_%  log_lost
+     (rtt and loss: pings to 192.168.122.1 during the flood; log_lost: drop-log events lost, xdp only)
+none  1           701.6           0.0        25.5       24.7       0.180            0         -
+nft   1           690.1         690.0        15.9       13.7       0.109            0         -
+xdp   1           682.6         682.6         8.7        5.7       0.128            0         0
+none  2           466.3           0.0        16.9       16.6       5.252         49.5         -
+nft   2           692.1         692.1        16.4       14.2       0.111            0         -
+xdp   2           709.7         709.7         8.0        5.7       0.097            0         0
+none  3           705.4           0.0        29.4       28.9       1.911          0.5         -
+nft   3           710.8         710.7        16.6       14.6       0.095            0         -
+xdp   3           697.0         696.8         8.2        5.7       0.086            0         0
+
+rules   load_ms  reload_ms  fw_cidr_bytes  fw_counters_bytes
+1000        108        121          36000             528000
+10000       214        114         360000            2400000
+100000      838        738        3600000           21120000

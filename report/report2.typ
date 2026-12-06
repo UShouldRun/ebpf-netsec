@@ -26,8 +26,8 @@
     nftables applying the same rules at its earliest hook on the host,
     and 27–44% less in a KVM guest, flat from 1k to 100k rules while
     nftables' cost grows, with no added latency and no loss of
-    legitimate traffic; on a `virtio_net` NIC, under the same 690 kpps
-    flood, it used 48% less CPU. Eight
+    legitimate traffic; on a `virtio_net` NIC, under the same 700 kpps
+    flood, it used 49% less CPU. Eight
     attacks on the firewall itself (IPv6 evasion, VLAN tags, UDP
     `sendto()`, spoofed and multi-CPU floods, map tamper, a startup
     window, a crash of the controller), fifteen checks in all, each
@@ -271,7 +271,7 @@ the privilege and tamper tests; two VM setups ran the rest
   table(
     columns: (auto, 1fr),
     table.header[Environment][Setting and use],
-    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs (6 for the veth benchmark), 3.8 GiB, on an AMD Ryzen 7 6800H host; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, containers, M5 and M4 on v1.0.4–v1.0.6, before the fixes of v1.0.8.],
+    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs (6 for the veth benchmark), 3.8 GiB, on an AMD Ryzen 7 6800H host; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, containers, M5, the exploit suite and M4 on the final build (v1.0.10).],
     [VirtualBox], [two Fedora VMs on an internal network. Exploit suite (on veth, native XDP) and containers (generic XDP).],
   ),
 ) <tab-env-vms>
@@ -399,8 +399,7 @@ run from 1k to 100k rules.
 
 #figure(
   caption: [RQ1 in one table: nftables at its earliest hook against
-  `fw`'s XDP layer; the final build on the host, v1.0.5–v1.0.6 on the
-  KVM guest. On veth one receive core is saturated; the NIC row
+  `fw`'s XDP layer; the final build in every setting. On veth one receive core is saturated; the NIC row
   compares CPU at one flood rate that neither filter found hard, not
   maximum rates.],
   table(
@@ -408,19 +407,19 @@ run from 1k to 100k rules.
     align: (left, left, right, right, right, right),
     table.header[Setting][Measure][No filter][nftables][`fw` (XDP)][`fw` vs. nftables],
     [Host, veth], [ns / packet], [1587], [498–522], [398–399], [20–24% less],
-    [KVM guest, veth], [ns / packet], [1340], [568–737], [415–416], [27–44% less],
+    [KVM guest, veth], [ns / packet], [1676], [569–741], [416], [27–44% less],
     [Host, veth], [CPU at 1 Mpps (%)], [100], [82–84], [74], [10–11% less],
-    [KVM guest, veth], [CPU at 1 Mpps (%)], [100], [85–98], [56], [33–42% less],
-    [KVM guest, `virtio_net`], [CPU at 690 kpps (% of 6 vCPUs)], [25.9], [16.4], [8.5], [48% less],
+    [KVM guest, veth], [CPU at 1 Mpps (%)], [100], [85–98], [56], [34–42% less],
+    [KVM guest, `virtio_net`], [CPU at 700 kpps (% of 6 vCPUs)], [27.5], [16.3], [8.3], [49% less],
   ),
 ) <tab-m4-summary>
 
 #figure(
-  caption: [Detail of the two veth runs (host: final build; guest:
-  v1.0.5), mean of 5 runs of 5 s. Values are for 1k / 10k / 100k rules.
+  caption: [Detail of the two veth runs, both on the final build, mean
+  of 5 runs of 5 s. Values are for 1k / 10k / 100k rules.
   The standard deviation is at most 5% of the mean for the drop rate
-  and 22 ns (host nftables at 1k; 3 ns for `fw`) or 5 ns (guest) for the
-  cost per packet. Every mode kept up with the fixed rates except no
+  and 22 ns (host nftables at 1k; 3 ns for `fw`) or 6 ns (guest, except
+  10k#super[c]) for the cost per packet. Every mode kept up with the fixed rates except no
   filter at 1 Mpps, which saturated its core (0.63 Mpps on the host).],
   text(size: 0.85em, table(
     columns: (auto, auto, auto, auto, auto, auto),
@@ -429,14 +428,16 @@ run from 1k to 100k rules.
     [Host], [no filter], [0.63], [1587], [76.7], [100.0],
     [], [nftables], [1.98 / 2.01 / 1.92], [506 / 498 / 522], [40.2 / 40.0 / 40.5], [82.5 / 82.3 / 83.7],
     [], [`fw` (XDP)], [2.51 / 2.51 / 2.51], [399 / 398 / 399], [37.0 / 37.0 / 36.9], [74.1 / 74.2 / 74.1],
-    [KVM guest], [no filter], [0.74], [1340], [59.1], [99.8],
-    [], [nftables], [1.76 / 1.50 / 1.36], [568 / 667 / 737], [41.6 / 36.4 / 36.6], [84.7 / 91.2 / 97.7],
-    [], [`fw` (XDP)], [2.16 / 2.15 / 2.16#super[a]], [416 / 416 / 415], [27.6 / 27.6 / 27.4], [56.6 / 56.6 / 56.3],
+    [KVM guest], [no filter], [0.60], [1676], [68.7], [99.8],
+    [], [nftables], [1.76 / 1.41 / 1.35], [569 / 722 / 741], [40.2 / 38.8 / 36.6], [85.4 / 92.9 / 97.6],
+    [], [`fw` (XDP)], [2.20 / 2.16 / 2.18#super[a]], [416 / 438 / 416], [29.7 / 30.4 / 29.6], [56.4 / 60.8 / 56.4],
   )),
 ) <tab-m4-veth>
 
 #text(size: 0.85em)[#super[a] A lower bound: XDP's core was 90% busy, because
-the generator, on a vCPU, could not send faster.]
+the generator, on a vCPU, could not send faster. #super[c] At 10k rules
+the same run was disturbed in both modes (nftables 933 ns, `fw` 538 ns); the
+other four give 670 and 413 ns.]
 
 At full speed the receive core is saturated, so the drop rate is the
 rate one core sustains and the time per packet is its cost
@@ -451,26 +452,29 @@ full speed, because each poll then finds few packets and its fixed
 overhead is shared by fewer.
 
 On the KVM guest's `virtio_net` NIC (@tab-m4-nic), three `hping3`
-floods from the host offered about 690 kpps. Both filters dropped every
-packet, and native XDP did it with 48% less CPU than nftables and 41%
+floods from the host offered about 700 kpps. Both filters dropped every
+packet, and native XDP did it with 49% less CPU than nftables and 40%
 of its softirq time, a wider gap than on veth, as §4.1 predicted.
-Without a filter the stack's work also doubled the round-trip time of
-pings during the flood (250 µs against 108–114 µs). This is a
+Without a filter the flood also reached the pings: their round-trip
+time rose to 0.18–1.9 ms against about 0.10 ms with either filter, and
+in one run, where the host's generator itself slowed to 466 kpps, half
+of them were lost; that run is left out of the no-filter row. This is a
 comparison at one rate, not of maximum rates: XDP used about half of
 one vCPU, and nftables about one, so neither was near its limit, and a
 generator able to saturate them was beyond our host. The maximum drop
 rates of @tab-m4-veth come from veth, which understates XDP's lead.
 
 #figure(
-  caption: [The NIC comparison (KVM guest, 6 vCPUs, v1.0.6), mean
-  of 3 runs of 10 s (spread under 1 point of CPU). CPU is a share of all
+  caption: [The NIC comparison (KVM guest, 6 vCPUs, final build), mean
+  of 3 runs of 10 s (2 for no filter; spread under 1 point of CPU for
+  the filters). CPU is a share of all
   six vCPUs; the last column divides busy CPU time by packets.],
   table(
     columns: (auto, auto, auto, auto, auto, auto),
     table.header[Mode][Offered (kpps)][CPU busy (%)][Softirq (%)][RTT (ms)][CPU per packet (µs)],
-    [no filter],         [698.1], [25.9], [25.2], [0.250], [2.2],
-    [nftables],          [690.9], [16.4], [14.3], [0.114], [1.4],
-    [`fw` (native XDP)], [683.2], [8.5],  [5.8],  [0.108], [0.75],
+    [no filter],         [703.5], [27.5], [26.8], [0.18–1.9], [2.3],
+    [nftables],          [697.7], [16.3], [14.2], [0.105], [1.4],
+    [`fw` (native XDP)], [696.4], [8.3],  [5.7],  [0.104], [0.72],
   ),
 ) <tab-m4-nic>
 
@@ -492,7 +496,7 @@ rates of @tab-m4-veth come from veth, which understates XDP's lead.
 ) <tab-m4-other>
 
 Neither filter adds latency measurable with `ping`: all round-trip
-times are 4.8–5.6 µs on the host and 5 µs on the guest, within the
+times are 4.8–5.6 µs on the host and 6–7 µs on the guest, within the
 run-to-run spread. Neither dropped legitimate traffic during a flood.
 The CIDR map costs 52 bytes per rule on Linux 6.8 and 36 on Linux 7.2,
 linear in the rule count; the two kernels account map memory
@@ -508,7 +512,8 @@ nftables at 1 Mpps in that build (11.6 points of the receive core), so the audit
 cancelled the CPU advantage of RQ1 below about 1.3 Mpps, and it
 blocked the controller's event loop for 180 ms each second. The final
 build reads at most 4096 entries a period and resumes there the next
-one: 0.84% of a core at 100k rules, 21 times less, and never more than
+one: 0.84% of a core at 100k rules (0.26 / 0.69 / 0.89% on the guest),
+21 times less, and never more than
 about 7 ms per period. The price is detection time: a change to a
 100k-rule policy is found within 25 s instead of 1 s. Attachments are
 still checked every second, and since the maps are no longer pinned
@@ -523,17 +528,17 @@ covers an attacker who already holds more than the firewall.
     columns: (auto, auto, auto, auto),
     align: (left, right, right, right),
     table.header[Operation][1k rules][10k rules][100k rules],
-    [`fw`: load the rule set], [4.8 / 20#super[b]], [49 / 53], [547 / 566],
-    [nftables: load the rule set], [11 / 7], [58 / 46], [738 / 518],
-    [`fw`: add one rule (full reload)], [7.3 / 6.6], [61 / 62], [660 / 668],
-    [nftables: add one element], [6.6 / 5.6], [24 / 23], [506 / 331],
+    [`fw`: load the rule set], [4.8 / 10#super[b]], [49 / 53], [547 / 569],
+    [nftables: load the rule set], [11 / 7.6], [58 / 43], [738 / 515],
+    [`fw`: add one rule (full reload)], [7.3 / 6.6], [61 / 62], [660 / 660],
+    [nftables: add one element], [6.6 / 6.0], [24 / 24], [506 / 327],
   ),
 ) <tab-m4-update>
 
-#text(size: 0.85em)[#super[b] One run took 79 ms; the median is 5.6 ms.]
+#text(size: 0.85em)[#super[b] One of 10 loads took 52 ms; the fastest took 5.5 ms.]
 
 `fw` loads a rule set 1.2–2.3× faster than `nft` on the host, about
-5.5 µs per rule; on the guest nftables loaded 10k and 100k rules 9–15%
+5.5 µs per rule; on the guest nftables loaded 10k and 100k rules 10–24%
 faster (@tab-m4-update). Adding one rule is a full reload in `fw`, so
 it grows with the policy, while nftables adds the element
 incrementally and is faster at every size on the host and from 10k
@@ -559,8 +564,11 @@ rules became about 55% slower (346 → 549 ms at 100k): a load now
 validates the whole file before touching a map, then sweeps out the
 previous generation and takes the digests the audit compares against,
 and each step walks every entry. That is the price of an atomic reload
-and of tamper detection. The guest and NIC tables were measured on
-v1.0.5–v1.0.6, before the second round.
+and of tamper detection. On the guest (Linux 7.2), measured on both
+sides of the second round (v1.0.5 and v1.0.10), XDP's cost did not
+move: 415–416 ns both times, and 49% less CPU than nftables on the NIC
+against 48% before. The host's 4–6% is therefore at most what the
+second round costs, and may be that run's noise.
 
 == Least privilege (M5, RQ2)
 
@@ -897,7 +905,7 @@ residue, each with an exploit that shows it before and after.
 = Limitations
 
 - *Maximum rates:* measured on veth only, which understates XDP's
-  lead. On the NIC the floods (690 kpps) used about half a vCPU with
+  lead. On the NIC the floods (700 kpps) used about half a vCPU with
   XDP, so that test compares CPU at one rate.
 - *Workload:* one flow from one source, received on one core, and /32
   rules only: the trie never matches across prefix lengths, and
@@ -938,9 +946,10 @@ The benchmark runs reported here are kept in `results/m4-v108/`
 (final build, host), `results/m4-20261206-host/` (host, v1.0.7),
 `results/audit-20261206/` and `results/audit-v108/`
 (self-audit cost before and after its budget, host), `results/m4-20261205/` (host, build before the
-exploit fixes) and `results/m4-20261206/` (final build, KVM guest), each with
+exploit fixes), `results/m4-kvm-v110/` (final build, KVM guest) and
+`results/m4-20261206/` (KVM guest, v1.0.5), each with
 raw measurements, summary and environment; the NIC run is in
-`results/nic-20261206/`.
+`results/nic-v110.txt` (final build; `results/nic-20261206/` for v1.0.6).
 
 `vm/run.sh` is the M6 check that the README is enough: it boots the
 official Ubuntu 24.04 cloud image, hands it the committed tree
@@ -992,8 +1001,8 @@ involved.
 nftables at its earliest hook on the host and 27–44% less on the KVM
 guest; the advantage grows with the policy, because nftables' cost
 grows with it and the LPM-trie lookup's does not. On a real NIC, where
-XDP runs before the packet buffer exists, the same 690 kpps flood cost
-48% less CPU; that rate stressed neither filter, so the NIC's maximum
+XDP runs before the packet buffer exists, the same 700 kpps flood cost
+49% less CPU; that rate stressed neither filter, so the NIC's maximum
 rates remain to be measured. Neither adds
 latency or drops legitimate traffic. The cgroup layer enforces workload
 policy that no packet field expresses, on real containers, as long as

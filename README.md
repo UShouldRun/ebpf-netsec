@@ -292,8 +292,8 @@ against 498–522 ns per packet. The two rounds of exploit fixes cost XDP about 
 per packet: 366–369 ns before them (`results/m4-20261205/`), 375–383 ns after
 the first (`results/m4-20261206-host/`). A veth pair hands XDP an `sk_buff`
 anyway, so on a real NIC the gap is larger. On a 6-vCPU KVM guest
-(`results/m4-20261206/`), the final build keeps XDP flat at ~416 ns per packet from 1k to 100k
-rules while nftables grows from 568 to 737 ns (1.37–1.78×).
+(`results/m4-kvm-v110/`), the final build keeps XDP flat at ~416 ns per packet from 1k to 100k
+rules while nftables grows from 569 to 741 ns (1.37–1.78×), the same as v1.0.5 there.
 
 On a real NIC, `bench/nic.sh` repeats the comparison with an external flood.
 Native XDP needs a NIC that supports it (`virtio_net` under QEMU/KVM; not
@@ -311,9 +311,9 @@ RTT and loss to the generator, drop-log loss. Then load/reload time and
 map memory for 1k, 10k and 100k CIDR rules. Stop the flood when the
 second table starts.
 
-Result (`results/nic-20261206/`, 6-vCPU KVM guest, three floods, ~690 kpps): both
-filters drop everything; XDP uses 8.5% CPU against nftables' 16.4% (48% less) and
-no filter's 25.9%.
+Result on the final build (`results/nic-v110.txt`, 6-vCPU KVM guest, three floods,
+~700 kpps): both filters drop everything; XDP uses 8.3% CPU against nftables' 16.3%
+(49% less) and no filter's 27.5%.
 
 ### Reproducibility on a fresh VM (M6)
 
