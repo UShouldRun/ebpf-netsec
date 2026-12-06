@@ -175,7 +175,7 @@ start_xdp() { # rules-file size → starts fw, records its start-up
   log="$out/fw-$2.err"
   local t0 t1
   t0=$(now_ns)
-  "$fw" -i "$host_if" -r "$1" -n $(( $2 + 64 )) "${gflag[@]}" > "${log%.err}.out" 2> "$log" &
+  "$fw" -i "$host_if" -r "$1" -n $(( $2 + 64 )) -t 0 "${gflag[@]}" > "${log%.err}.out" 2> "$log" & # -t 0: no self-audit
   fw_pid=$!
 
   if ! wait_for "$log" 'rules loaded' 1 120; then

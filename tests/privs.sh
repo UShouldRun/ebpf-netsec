@@ -328,9 +328,10 @@ tamper_case() { # name by(pin|id) expect(tampered|blocked) launcher [launcher ar
   check "blocked source dropped again"    0   "$(peer_ping "$bad" 2 0.2)"
 }
 
-echo "tamper: fw pinned at $pin, running with CAP_BPF + CAP_NET_ADMIN"
+echo "tamper: fw pinned at $pin, running with CAP_BPF + CAP_NET_ADMIN, self-audit off"
 use as_root_with cap_bpf,cap_net_admin
-start_fw tamper -p "$pin"
+# -t 0: this asks who CAN tamper; the self-audit that repairs it is tests/exploits.sh (4a-d)
+start_fw tamper -p "$pin" -t 0
 
 if wait_for "$log" 'rules loaded'; then
   check "fw_cidr is pinned"                       yes "$(yes_no test -e "$pin/fw_cidr")"
