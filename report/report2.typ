@@ -504,9 +504,10 @@ independent of the rule count.
 The firewall meets the Assignment \#1 target: it loads, attaches and
 enforces with `CAP_BPF` and `CAP_NET_ADMIN` and nothing else, even as a
 non-root user (@tab-m5-audit), and either capability alone is refused.
-It reached that result only after a parser rewrite (§6), twice.
-#todo[Re-run `tests/privs.sh` on the final build, whose IPv6 walk also
-reads through `bpf_xdp_load_bytes`.] The audit also
+It reached that result only after a parser rewrite (§6), twice. The
+table was measured on the build before the exploit fixes; the final
+build gives the same results on the KVM guest (Linux 7.2), as root and
+as `nobody`. The audit also
 shows the risk Assignment \#1 described for containers: `CAP_SYS_ADMIN`
 alone is enough, because it implies `CAP_BPF`, `CAP_PERFMON` and the
 network rights @man-capabilities. A container granted `CAP_SYS_ADMIN`
@@ -638,7 +639,14 @@ exploit 1 advanced a packet pointer by each header's length, a
 variable. A privilege check on the KVM guest (Linux 7.2) caught it:
 with `CAP_BPF` + `CAP_NET_ADMIN` the verifier rejected the programs,
 and only adding `CAP_PERFMON` let them load. The walk now carries an
-offset and reads each header with `bpf_xdp_load_bytes`. Least
+offset and reads each header with `bpf_xdp_load_bytes`. Even then the
+audit failed once more, on a line with no variable in it: copying the
+IPv6 addresses with `__builtin_memcpy` from the header made clang put
+the field offset, a constant, in a register and add it to the packet
+pointer (`r2 += r1`). Without `CAP_PERFMON` the verifier accepts
+pointer arithmetic only with an immediate operand, whatever the
+register holds, so the addresses are now read with
+`bpf_xdp_load_bytes` too. Least
 privilege is not a property a program keeps once it has it: any change
 to the parser can lose it, which is why the audit belongs in the test
 suite.

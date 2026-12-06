@@ -132,7 +132,7 @@ as_root_with() { # cap_a,cap_b → uid 0, bounding set reduced to exactly those
 }
 
 as_nobody() { # uid nobody, no capabilities
-  printf '%s\n' setpriv --reuid=nobody --regid=nogroup --clear-groups --inh-caps=-all --
+  printf '%s\n' setpriv --reuid=nobody --regid="$(id -gn nobody)" --clear-groups --inh-caps=-all -- # nogroup on Ubuntu, nobody on Fedora
 }
 
 as_nobody_with() { # cap_a,cap_b → uid nobody, those as ambient capabilities
