@@ -609,7 +609,7 @@ The rules are now written first; 0 of 300 were answered.
 = Development findings
 
 The brief asks for the verifier failures and portability constraints
-we met. Five shaped the result.
+we met. Six shaped the result.
 
 *Verifier: pointer arithmetic needs `CAP_PERFMON`.* The first version
 of the parser computed the L4 header as `ip + ihl * 4`, the usual way.
@@ -659,6 +659,19 @@ lacked `CONFIG_IRQ_TIME_ACCOUNTING`, so softirq time in `/proc/stat` was
 sampled at timer ticks and gave contradictory numbers (less CPU at a
 higher rate). Both are fixed in the method of §4.4; we report them
 because they invalidate the naive measurement on a stock kernel.
+
+*Portability: kernels.* The ancestor walk of §3.2 is a loop of at most
+16 steps, which Linux 7.2 accepted at every privilege level. The first
+M6 run, on Linux 6.8, rejected it without `CAP_PERFMON`: "the sequence
+of 8193 jumps is too complex", with the loop counter at 4097. Without
+`CAP_PERFMON` that verifier also explores the mispredicted side of each
+conditional jump, as a CPU might execute it speculatively (Spectre v1);
+on the exit test `level == 17` that side runs the loop again, and so on
+until the verifier gives up. Newer kernels place a speculation barrier
+instead of exploring that side, which is why Linux 7.2 accepted the
+program. Unrolling the loop removes the exit test and loads on both.
+Least privilege has to be checked on the oldest kernel the README
+supports, not only on the one at hand.
 
 *Portability: hypervisors.* Native XDP needs driver support, and a
 VM's virtual NIC decides it: VirtualBox offered none we could use
@@ -729,9 +742,8 @@ may do, and make the policy's integrity observable.
 - *Sampling:* the drop log samples 1 in 1024 drops, which is why no
   events were lost; a full log under flood would lose events, and the
   counter that reports them is the safeguard.
-- *Reproducibility:* M6, a fresh VM built from the README alone, has a
-  harness (`vm/run.sh`) but has not been run yet. #todo[Run M6 and
-  report it here and in §9.]
+- *Reproducibility:* the fresh-VM check (M6) covers one distribution,
+  Ubuntu 24.04 on Linux 6.8; Fedora on Linux 7.2 was set up by hand.
 
 = Reproducibility
 
@@ -760,10 +772,27 @@ lists, then builds and runs M3, M5 and one benchmark run, and returns a
 log and exit status per step. Writing it already exposed one README gap:
 on Ubuntu, `bpftool` needs `linux-tools-common` and
 `linux-tools-$(uname -r)`, which were not listed.
-#todo[M6: install `qemu-system-x86` and `qemu-utils`, run `vm/run.sh`
-(no root needed, only `/dev/kvm` access; about 15–25 min), fix any README
-gap it finds, and report the result with the commit hash it ran
-(`results/commit`).]
+We ran it on the final source tree, on a 6-vCPU guest (results in
+`results/m6-20261206/`). The README was enough: on Ubuntu 24.04.5,
+Linux 6.8, clang 18.1, libbpf 1.3 and bpftool 7.4, every step exited 0
+(@tab-m6). The first run did not pass. M5 found that on Linux 6.8 the
+cgroup programs no longer loaded with `CAP_BPF` + `CAP_NET_ADMIN` (§6),
+a fault no run on our own, newer kernels could have shown.
+
+#figure(
+  caption: [M6 on a fresh Ubuntu 24.04 VM, built from the README alone.],
+  table(
+    columns: (auto, 1fr),
+    table.header[Step][Result],
+    [install, build], [packages listed in the README; `make` without warnings],
+    [M3 (`tests/run.sh`)], [48 passed, 0 failed],
+    [M5 (`tests/privs.sh`)], [39 passed, 0 failed (first run: 15 of 18 audit checks, before the fix of §6)],
+    [M4 (one 2 s run)], [ns per packet: no filter 1502, nftables 561–604, `fw` 504–505 at 1k–100k rules],
+  ),
+) <tab-m6>
+
+The single short M4 run in a VM is a smoke test, not a measurement, but
+it keeps the order of §5.2: XDP below nftables, flat in the rule count.
 
 = Ethical and legal considerations
 

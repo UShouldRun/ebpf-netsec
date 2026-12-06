@@ -293,8 +293,6 @@ second table starts.
 
 ### Reproducibility on a fresh VM (M6)
 
-> **TODO:** this harness has not been run end to end yet.
-
 ```sh
 sudo apt install qemu-system-x86 qemu-utils xorriso   # host, once
 vm/run.sh                                             # not root; needs /dev/kvm
@@ -306,6 +304,11 @@ runs `make`, M3, M5 and a short M4 (one run), writes the results to a second
 disk and powers off. Output: `build/vm/m6-<time>/results/` (a log and exit
 status per step, `environment.log`, the benchmark). Uncommitted changes are
 not part of the run.
+
+Result on the final tree (`results/m6-20261206/`, Ubuntu 24.04.5, Linux 6.8, 6 vCPUs):
+every step exited 0, M3 48/48, M5 39/39. Its first run caught a verifier
+rejection on Linux 6.8 without `CAP_PERFMON` (the cgroup ancestor loop), fixed by
+unrolling it.
 
 The tests also need `iproute2`, `iputils-ping`, `python3`, `nftables`,
 `ethtool` and `libcap2-bin` (`capsh`), and the benchmark the `pktgen`

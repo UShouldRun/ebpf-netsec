@@ -48,7 +48,10 @@ static __always_inline bool __cgroup_connect_allowed(const struct bpf_sock_addr*
   key.dst = guard->dst;
 
   /* An allow-listed cgroup covers its whole subtree: a container runtime puts the
-   * workload (and every `exec`) in sub-cgroups of the scope the rule names. */
+   * workload (and every `exec`) in sub-cgroups of the scope the rule names.
+   * Unrolled: without CAP_PERFMON, older verifiers (Linux 6.8) also walk the mispredicted
+   * side of the exit test (Spectre v1), so a rolled loop never ends ("jumps too complex"). */
+#pragma unroll
   for (i32 level = 1; level <= FW_CG_MAX_DEPTH; level++) {
     key.cgroup_id = bpf_get_current_ancestor_cgroup_id(level);
     if (key.cgroup_id == 0) /* past the task's own cgroup */
