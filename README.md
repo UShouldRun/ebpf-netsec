@@ -36,36 +36,46 @@ Runs in the driver receive path, **before** the socket buffer exists —
 the cheapest place in the kernel to drop a packet. Three rule classes,
 each backed by its own map:
 
-| Rule class       | Map type      | Notes                              |
-|------------------|---------------|-------------------------------------|
-| CIDR blocklist   | LPM trie      | longest-prefix match on source IP   |
-| Port/protocol    | hash map      | denylist keyed by port + protocol   |
-| Rate limit       | per-CPU hash  | per-source counters, no locks in hot path |
+| Rule                          | Map type                 | Notes |
+|-------------------------------|--------------------------|-------|
+| `cidr <a.b.c.d/len \| x::/len>` | LPM trie (one per family) | longest-prefix match on source IP |
+| `port <tcp\|udp> <port>`       | hash map                 | denylist keyed by port + protocol, both families |
+| `rate <pps> <burst>`          | LRU per-CPU hash         | token bucket per source (IPv6: per /64), no locks in hot path |
+| `rate-global <pps> <burst>`   | per-CPU array            | one bucket for every source: spoofed sources cannot multiply the rate |
+
+IPv4 and IPv6 are both parsed. IPv6 extension headers are walked (up to 6)
+to find the ports; a longer chain is dropped as evasive, since it only
+serves to hide the L4 header.
 
 Every verdict increments per-rule counters; dropped packets are sampled
 into a **ring buffer** for logging.
 
 ### Layer 2 — cgroup/socket (workloads)
 
-Attached to each container's cgroup. Sees `connect(2)`/`bind(2)` with the
+Attached to each container's cgroup. Sees `connect(2)`/`sendto(2)`/`bind(2)` with the
 workload's identity attached — no packet is ever parsed. Only allow-listed
 containers may connect to a given network or port; no container may bind
 the host's service ports.
 
 | Rule                                          | Map                            | Notes |
 |-----------------------------------------------|--------------------------------|-------|
-| `connect <cgroup> <a.b.c.d/len> [<proto> <port>]` | LPM trie (guard) + hash (allow) | the network, or one port on it, becomes guarded; only allow-listed cgroups reach it, everything unguarded stays open |
+| `connect <cgroup> <cidr> [<proto> <port>]` | LPM trie (guard) + hash (allow) | the network (IPv4 or IPv6), or one port on it, becomes guarded; only allow-listed cgroups reach it, by `connect(2)` or UDP `sendto(2)`; everything unguarded stays open |
 | `bind <proto> <port>`                         | hash                           | no workload under the attach point may bind it |
 
-`connect4`/`connect6`/`bind4`/`bind6` are all hooked, so an IPv6 socket
-(including a `::ffff:a.b.c.d` address) cannot walk around an IPv4 rule.
-Native IPv6 destinations are not guarded yet.
+`connect4/6`, `sendmsg4/6` and `bind4/6` are all hooked. IPv4 rules are
+stored IPv4-mapped, so an IPv6 socket aimed at `::ffff:a.b.c.d` meets the
+same rule. Raw sockets bypass these hooks: containers must run without
+`CAP_NET_RAW`.
 
 ### Controller (user space, libbpf/CO-RE)
 
 Reads a declarative rule file, populates and updates the maps without
 reloading programs, pins programs and maps in bpffs, and exports counters
-and drop logs. CO-RE (via BTF relocations resolved at load time) lets one
+and drop logs. Rules are loaded **before** the programs attach, so there is
+no moment where the firewall is up with empty maps. Every second it
+**audits** the kernel state: rules are re-applied from memory and anything
+deleted, changed or injected in the maps — or any program detached — by
+another `CAP_BPF` process is repaired and reported (`tamper detected`). CO-RE (via BTF relocations resolved at load time) lets one
 binary run across kernel versions.
 
 ### Evaluation (vs. nftables)
@@ -145,7 +155,7 @@ are actually called end up in the binary.
 ### Run
 
 ```sh
-sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>] [-v]
+sudo build/fw -i <ifname> -r rules.conf [-c /sys/fs/cgroup/<slice>] [-p /sys/fs/bpf/fw] [-g] [-n <s_cidr>] [-t <secs>] [-v]
 ```
 
 `-p` pins the maps and links under that bpffs directory; a pinned link keeps
@@ -156,7 +166,9 @@ maps). Without `-g` the XDP program attaches in native (driver) mode or fails;
 `-c` only layer 1 runs. `kill -HUP` reloads the rule file (added and
 removed rules apply without reloading programs; a bad file keeps the old
 policy), `kill -USR1` prints the counters and the number of drop-log
-events lost to a full ring buffer. Rule file syntax is documented in
+events lost to a full ring buffer. `-t` sets the tamper-audit period
+(default 1 s; `-t 0` turns it off for benchmark runs, since each audit
+re-writes every rule). Rule file syntax is documented in
 `lib/controller/include/controller.h`.
 
 Messages (start-up, reloads, rule-file errors with their line number, the
@@ -179,6 +191,45 @@ then reloads the rules and checks removals, the rate limit and a bad
 rule file. It exits with the number of failed checks and cleans up
 after itself (logs stay in the printed temp directory).
 
+`make check` runs the rule-parser self-check (no root needed).
+
+### Containers (use case B)
+
+Two real podman containers on the firewall VM: only `fw-fetcher` may
+reach the registry host (another VM), no container may bind 9100, and
+neither can open a raw socket (`--cap-drop=NET_RAW`).
+
+```sh
+python3 tests/net.py serve 9200 9201       # on the registry VM (open the ports there); not needed if <registry-ip> is this VM
+sudo tests/containers.sh <iface> <registry-ip> [-g]   # on the firewall VM
+```
+
+A `connect` rule names the container's scope
+(`/sys/fs/cgroup/machine.slice/libpod-<id>.scope`) and covers its whole
+subtree, so the workload and every `podman exec` match it. The hooks attach
+to `machine.slice`. A restarted container gets a new cgroup: regenerate the
+rule file and reload.
+
+### Exploits (M5)
+
+`tests/exploits.sh` runs each attack against a fresh firewall and prints
+`BLOCKED` or `OPEN`. Running it on the build before the fixes gives the
+other column of the comparison:
+
+```sh
+sudo tests/exploits.sh                                  # after
+git worktree add /tmp/fw-old 9f98810 && make -C /tmp/fw-old
+sudo FW=/tmp/fw-old/build/fw tests/exploits.sh          # before
+```
+
+| # | Attack | Fix |
+|---|--------|-----|
+| 1 | IPv6: denied port reached over IPv6; ports hidden behind extension headers; IPv6 services unguardable | IPv6 parser with bounded extension walk, IPv6 CIDR/rate maps, one dual-family destination trie |
+| 2 | UDP `sendto()` without `connect()` skips the connect hooks | `cgroup/sendmsg4/6` apply the same policy |
+| 3 | Spoofed sources each get a fresh per-source bucket | `rate-global` bucket over all sources |
+| 4 | A `CAP_BPF` process deletes rules or detaches programs (He et al.) | 1 s audit re-applies rules and re-attaches programs; prevention needs the container to lack `CAP_BPF` |
+| 5 | Programs attached before the rules: firewall "up" but empty | rules load first, attach second |
+
 ### Privilege audit and map tamper (M5)
 
 ```sh
@@ -199,11 +250,12 @@ then has a second process try to delete a rule from the pinned CIDR map:
 |--------------------------------------------|--------------------------------|
 | nobody, with or without `CAP_BPF`          | blocked: `/sys/fs/bpf` is 1700 |
 | root uid + `CAP_BPF`, by map id            | blocked: needs `CAP_SYS_ADMIN` |
-| root uid + `CAP_BPF`, by pin path          | rule deleted; a reload restores it |
+| root uid + `CAP_BPF`, by pin path          | rule deleted; the self-audit (`-t`, default 1 s) restores it, see exploit 4 |
 
-The XDP parser reads the L4 ports with `bpf_xdp_load_bytes`: `ip + ihl`
-(a packet pointer plus a variable) is refused by the verifier without
-`CAP_PERFMON`.
+The XDP parser reads everything at a variable offset (L4 ports after IPv4
+options, IPv6 extension headers) with `bpf_xdp_load_bytes`: a packet pointer
+plus a variable is refused by the verifier without `CAP_PERFMON`. The tamper
+case runs `fw` with `-t 0`, so it measures who *can* tamper, not the repair.
 
 ### Benchmark (M4)
 
@@ -222,6 +274,22 @@ The run used in the report is kept in `results/m4-20261205/`. Per receive
 core, `fw` drops 2.71–2.73 Mpps against nftables' 2.19–2.02 Mpps (1.24–1.35×,
 widening with the rule count) at ~366 ns against 458–496 ns per packet. A veth
 pair hands XDP an `sk_buff` anyway, so on a real NIC the gap is larger.
+
+On a real NIC, `bench/nic.sh` repeats the comparison with an external flood.
+Native XDP needs a NIC that supports it (`virtio_net` under QEMU/KVM; not
+VirtualBox's adapters). From the traffic generator, flood the firewall VM
+from a spoofed source, then on the firewall VM:
+
+```sh
+sudo hping3 --flood --udp -p 9001 -a <flood-src> <firewall-ip>   # generator
+sudo bench/nic.sh <iface> <flood-src> <generator-ip> [-g]       # firewall VM
+```
+
+No filter, nftables (prerouting, priority -300) and XDP in turn, 3 runs of
+10 s each (`DUR`, `REPS`): offered and dropped rate, CPU and softirq, ping
+RTT and loss to the generator, drop-log loss. Then load/reload time and
+map memory for 1k, 10k and 100k CIDR rules. Stop the flood when the
+second table starts.
 
 ### Reproducibility on a fresh VM (M6)
 
@@ -243,20 +311,19 @@ The tests also need `iproute2`, `iputils-ping`, `python3`, `nftables`,
 `ethtool` and `libcap2-bin` (`capsh`), and the benchmark the `pktgen`
 module (`linux-modules-extra-$(uname -r)` on kernels that do not ship it).
 
-## Known issues (TODO)
+## Known issues
 
-Found by code review after the test suites passed: the suites check that each
-rule works (conformance), not that it cannot be evaded. None is fixed yet;
-each should get an evasion test in `tests/run.sh` that fails before its fix.
+Found by code review after the test suites passed; the exploits of
+`tests/exploits.sh` turned most of them into tests.
 
-| # | Issue | Where | Severity |
-|---|-------|-------|----------|
-| 1 | Tiny-fragment bypass of `port` rules: a first fragment cut before the ports is passed (no CIDR check either); its later fragments only meet the CIDR check, and reassembly delivers the packet to the denied port | `lib/xdp/src/xdp.bpf.c`, `fw_xdp` | high |
-| 2 | UDP egress bypass at layer 2: only `connect`/`bind` are hooked, so `sendto()` on an unconnected UDP socket reaches a guarded network; raw sockets bypass all socket hooks | `lib/cgroup/src/cgroup.bpf.c` | high |
-| 3 | IPv6 and VLAN-tagged frames pass layer 1 unfiltered | `__xdp_parse` | high where the host has IPv6 |
-| 4 | The rate limit is per source and per CPU: spoofed sources each get a full burst, N CPUs allow N× the rate | `__xdp_over_rate` | medium |
-| 5 | Fails open: without `-p`, every program detaches when `fw` exits or crashes | `src/main.c` | medium |
-| 6 | Map tamper: a root-uid process with only `CAP_BPF` can edit the pinned maps (M5) | deployment | medium |
+| # | Issue | Status |
+|---|-------|--------|
+| 1 | Tiny-fragment bypass of `port` rules (first fragment cut before the ports) | fixed: unreadable TCP/UDP ports are dropped as evasive after the CIDR check |
+| 2 | UDP `sendto()` without `connect()` reaches a guarded network | fixed: `cgroup/sendmsg4/6` (exploit 2); raw sockets still bypass every socket hook, so workloads must lack `CAP_NET_RAW` |
+| 3 | IPv6 passes layer 1; VLAN-tagged frames pass layer 1 | IPv6 fixed (exploit 1); VLAN still open |
+| 4 | Rate limit per source and per CPU: spoofed sources get a fresh burst each | fixed for spoofing with `rate-global` (exploit 3); still per CPU |
+| 5 | Fails open: without `-p`, every program detaches when `fw` exits or crashes | open |
+| 6 | Map tamper by a root-uid process with `CAP_BPF` through the pinned maps | detected and repaired within one audit period (exploit 4), not prevented |
 
 ## More on eBPF
 

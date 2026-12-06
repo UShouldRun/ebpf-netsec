@@ -14,22 +14,29 @@
     Our Assignment \#1 report asked two questions of eBPF as a security
     substrate: which hook a defense should use, and whether the substrate
     itself can be deployed safely. We answer them with a prototype, a
-    two-layer firewall: an XDP program drops packets by source CIDR,
-    destination port and per-source rate before an `sk_buff` exists, and
-    cgroup socket hooks restrict which workloads may `connect(2)` to a
-    network or `bind(2)` a host port. A user-space controller loads both
-    with libbpf/CO-RE and changes policy at runtime through maps. All 34
-    positive and negative enforcement cases pass at both layers. On one
+    two-layer firewall: an XDP program drops IPv4 and IPv6 packets by
+    source CIDR, destination port and rate before the network stack sees
+    them, and cgroup socket hooks restrict which workloads may
+    `connect(2)` or `sendto(2)` a network or `bind(2)` a host port. A
+    user-space controller loads both with libbpf/CO-RE, changes policy at
+    runtime through maps and audits them every second. All 48 positive
+    and negative enforcement cases pass at both layers, and the policy
+    holds on two podman containers. On one
     receive core the XDP layer drops 2.71–2.73 Mpps against 2.19–2.02 Mpps
     for nftables applying the same rules at its earliest hook (1.24–1.35×,
     widening from 1k to 100k rules) at 366–369 ns against 458–496 ns per
-    packet, with no added latency and no loss of legitimate traffic. The
+    packet, with no added latency and no loss of legitimate traffic; on a
+    `virtio_net` NIC the same flood costs 44% less CPU with XDP. Ten
+    attacks on the firewall itself (IPv6 evasion, UDP `sendto()`,
+    spoofed-source floods, map tamper, a startup window) were all open on
+    the first complete build and all closed on the final one. The
     firewall loads and enforces with only `CAP_BPF` and `CAP_NET_ADMIN`,
     as root or as an unprivileged user, but only after we rewrote its
     parser: the verifier refuses variable-offset packet pointer arithmetic
     without `CAP_PERFMON`. A privilege audit shows `CAP_SYS_ADMIN` alone
     suffices to run it, and a map-tamper test shows any root-uid process
-    holding `CAP_BPF` can rewrite the policy through its pinned maps.
+    holding `CAP_BPF` can rewrite the policy through its pinned maps,
+    which the self-audit repairs within a second but cannot prevent.
   ],
 )
 
@@ -68,13 +75,17 @@ correctly, so correctness is measured first.
 Our contributions are:
 
 - a two-layer eBPF firewall (XDP for packets, cgroup socket hooks for
-  workloads) with a controller that changes policy without reloading
-  programs, about 2,600 lines of C (excluding vendored libraries);
-- a policy test suite of 34 positive and negative cases covering every
-  rule class at both layers, runtime reload and failure behaviour;
+  workloads) over IPv4 and IPv6, with a controller that changes policy
+  without reloading programs and repairs tampered maps and detached
+  programs, about 3,200 lines of C (excluding vendored libraries);
+- a policy test suite of 48 positive and negative cases covering every
+  rule class at both layers, runtime reload and failure behaviour, and
+  the same policy enforced on two podman containers;
+- an exploit suite of ten attacks on the firewall itself, each shown
+  open on the first complete build and closed on the final one;
 - a benchmark harness that measures receive cost per packet on an
   isolated core, against nftables and against no filter, at 1k, 10k
-  and 100k rules;
+  and 100k rules, and a second comparison on a `virtio_net` NIC;
 - a privilege audit over seven capability sets and a map-tamper test
   over five attackers, and the verifier failure we had to design
   around to reach the least-privilege result.
@@ -93,14 +104,15 @@ prototype tests.
 - *Assets:* the policy (the rule maps), the programs attached to the
   interface and the cgroup tree, and the counters and drop log that
   report what the firewall did.
-- *Adversaries outside the host* send arbitrary IPv4 traffic to it,
-  including floods from spoofed or real sources. They hold no
-  privileges on the host.
+- *Adversaries outside the host* send arbitrary IPv4 and IPv6 traffic
+  to it, including floods from spoofed or real sources and packets
+  crafted to hide their transport header. They hold no privileges on
+  the host.
 - *Adversaries inside the host* are workloads in cgroups under the
   attachment point (stand-ins for containers) and local processes with
   some subset of the root user's capabilities. They may try to reach
-  guarded networks, bind host service ports, or edit the firewall's
-  maps.
+  guarded networks by any socket call, bind host service ports, or edit
+  the firewall's maps and detach its programs.
 - *Trusted:* the kernel, its verifier and JIT, the controller binary
   and the rule file. A verifier or JIT bug is out of scope here; that
   part of the threat model is the subject of the critique in
@@ -128,8 +140,8 @@ the object.
 
 == Layer 1: XDP (packets)
 
-The XDP program parses Ethernet, IPv4 and, for TCP and UDP, the ports,
-then applies three rule classes in order; the first match drops.
+The XDP program parses Ethernet, IPv4 or IPv6 and, for TCP and UDP,
+the ports, then applies its checks in order; the first match drops.
 
 #figure(
   caption: [Layer 1 rule classes and their maps.],
@@ -138,30 +150,44 @@ then applies three rule classes in order; the first match drops.
     table.header[Rule class][Map][Why this map],
     [CIDR blocklist], [LPM trie], [longest-prefix match on the source address],
     [Port/protocol], [hash], [exact match on destination port and protocol],
-    [Rate limit], [LRU per-CPU hash], [a per-source token bucket with no lock in the hot path; LRU so a spoofed flood cannot fill it],
+    [Rate limit], [LRU per-CPU hash], [a per-source token bucket (IPv6 per /64, which one host controls) with no lock in the hot path; LRU so a spoofed flood cannot fill it],
+    [Global rate], [per-CPU array], [one bucket for all sources together, so a new spoofed source per packet does not escape the limit],
   ),
 ) <tab-l1>
 
-Non-first IPv4 fragments carry no L4 header, so only the CIDR check
-applies to them. IPv6 packets pass unfiltered; this is a stated gap
-(§8).
+Each address family has its own CIDR trie; port rules apply to both.
+IPv6 extension headers are walked in an unrolled loop of at most six
+steps, which bounds the verifier's path count; a transport header
+hidden beyond them, or a TCP or UDP header too short to hold its ports,
+is dropped as *evasive* after the CIDR check (§5.4). Non-first
+fragments carry no L4 header, so only the CIDR check applies to them.
+Everything at a variable offset is read with `bpf_xdp_load_bytes`, for
+the reason in §6.
 
 == Layer 2: cgroup socket hooks (workloads)
 
-`cgroup/connect4`, `connect6`, `bind4` and `bind6` programs attach to a
-cgroup and see each socket call with the caller's cgroup identity; no
-packet is parsed. A `connect` rule names a cgroup and a network
-(optionally one port on it). The network becomes *guarded*: only
-allow-listed cgroups may connect to it, and everything unguarded stays
-open. A `bind` rule forbids every workload under the attachment point
+`cgroup/connect4`, `connect6`, `sendmsg4`, `sendmsg6`, `bind4` and
+`bind6` programs attach to a cgroup and see each socket call with the
+caller's cgroup identity; no packet is parsed. A `connect` rule names a
+cgroup and a network (IPv4 or IPv6, optionally one port on it). The
+network becomes *guarded*: only allow-listed cgroups may reach it, by
+`connect()` or by a UDP `sendto()` that never calls `connect()`, and
+everything unguarded stays open. A `bind` rule forbids every workload under the attachment point
 from binding a host port. Hooking the IPv6 calls matters: an IPv6
 socket connecting to a `::ffff:a.b.c.d` address skips `connect4`, so
-`connect6` applies the IPv4 rules to v4-mapped addresses.
+IPv4 destinations are stored IPv4-mapped in the same trie as IPv6 ones
+and `connect6` meets the IPv4 rules. An allow rule covers its cgroup's
+whole subtree: the program tries the caller's cgroup and each ancestor
+(`bpf_get_current_ancestor_cgroup_id`), because a container runtime
+puts the workload, and every `podman exec`, in sub-cgroups of the
+scope the rule names.
 
 == Controller
 
-The controller parses a declarative rule file and writes the maps; it
-never reloads a program to change policy. A reload (`SIGHUP`) parses
+The controller parses a declarative rule file (`cidr`, `port`, `rate`,
+`rate-global`, `connect`, `bind`) and writes the maps; it never reloads
+a program to change policy. At startup the rules are written *before*
+any program attaches, so the firewall is never up with empty maps. A reload (`SIGHUP`) parses
 the whole file first, so a bad file changes nothing and the old policy
 stays. It then writes the new entries over the old ones and deletes the
 entries of the previous load, so the maps are never empty in between.
@@ -173,11 +199,22 @@ exits. The controller refuses a pin directory that already holds a
 previous run's objects, since pinning over them would leave the paths
 pointing at maps the running firewall no longer uses (§6).
 
+Every second (`-t`) the controller audits itself. It computes an
+order-independent digest of each policy map, with the reload generation
+masked out, and compares it with the digest stored after the last load;
+if any map differs, it re-applies the rule file, which also removes
+injected entries. It then checks that its XDP program is still the one
+on the interface and that each cgroup hook is still attached, and
+re-attaches what is missing. Both repairs are logged as `tamper
+detected`.
+
 = Methodology
 
 == Environment
 
-All experiments ran on one machine; no traffic left it.
+No traffic left our own machines. The benchmark host below ran M4 and
+the privilege and tamper tests; two VM setups ran the rest
+(@tab-env-vms).
 
 #figure(
   caption: [Experimental environment.],
@@ -200,18 +237,36 @@ All experiments ran on one machine; no traffic left it.
   but absolute rates are specific to veth. In particular, veth hands
   XDP a packet already built as an `sk_buff`, so XDP pays for building
   and freeing it; on a real NIC native XDP runs before that buffer
-  exists, and the gap to nftables should be larger. #todo[Repeat on the
-  planned VMs (virtio_net) and report both.]
+  exists, and the gap to nftables should be larger. We therefore
+  repeated the comparison on a `virtio_net` NIC (@tab-m4-nic).
 ]
+
+#figure(
+  caption: [Virtual machines.],
+  table(
+    columns: (auto, 1fr),
+    table.header[Environment][Setting and use],
+    [KVM guest], [Fedora 45, Linux 7.2.11, 2 vCPUs, 3.8 GiB; clang 23.1.6, libbpf 1.7.0, bpftool 7.7.0, nftables 1.1.6, podman 6.1.3; `virtio_net` with native XDP. M3, M4 on a NIC, a privilege check.],
+    [VirtualBox], [two Fedora VMs on an internal network. Exploit suite (on veth, native XDP) and containers (generic XDP).],
+  ),
+) <tab-env-vms>
+
+VirtualBox could not run native XDP on its NICs: its `e1000` has no
+driver support, and its paravirtualized `virtio-net` refused XDP with
+`EOPNOTSUPP`, because the device does not let the guest turn off
+receive offloads (`rx-gro-hw` stays on), which the `virtio_net` driver
+requires.
 
 == Correctness (M3)
 
 `tests/run.sh` builds a namespace with an allowed and a blocked source
 (layer 1) and two cgroups standing in for an allowed and a denied
 container (layer 2), then checks every positive and negative case of
-the rule classes, the counters and the drop log, and runtime reload:
-removed rules must stop matching, kept ones must keep matching, and a
-bad rule file must leave the running policy intact.
+the rule classes in both address families, the counters and the drop
+log, and runtime reload: removed rules must stop matching, kept ones
+must keep matching, and a bad rule file must leave the running policy
+intact. `tests/containers.sh` repeats use case B on two podman
+containers.
 
 == Privileges and tampering (M5)
 
@@ -219,10 +274,16 @@ bad rule file must leave the running policy intact.
 bounding set reduced by `setpriv`, or the unprivileged user `nobody`
 with ambient capabilities via `capsh`), reads the effective set from
 `/proc/<pid>/status`, and checks live enforcement at both layers. It
-then runs `fw` with pinned maps and lets five attackers try to delete
-the blocked source from the CIDR map with `bpftool`. A deletion counts
-as a successful tamper only if the blocked source's traffic then gets
-through; the test also checks that a reload restores the rule.
+then runs `fw` with pinned maps and its self-audit off, and lets five
+attackers try to delete the blocked source from the CIDR map with
+`bpftool`. A deletion counts as a successful tamper only if the blocked
+source's traffic then gets through; the test also checks that a reload
+restores the rule.
+
+`tests/exploits.sh` runs ten attacks on the firewall, each against a
+fresh instance, and prints `BLOCKED` or `OPEN`. We ran it against two
+builds: v0.6.0, the first that implemented the whole proposal, and the
+final one.
 
 == Performance (M4)
 
@@ -251,23 +312,56 @@ is read in nanoseconds from `/proc/<pid>/schedstat`.
   warm-up. Tables give the mean, with the standard deviation where it
   matters.
 
+On the KVM guest, `bench/nic.sh` runs the three modes (nftables in a
+prerouting chain at priority -300) under one `hping3` flood of
+minimum-size UDP from a spoofed source, sent by the host over the
+guest's `virtio_net`: 3 runs of 10 s each, measuring offered and
+dropped rate, the guest's total and softirq CPU, and the round-trip
+time of pings whose replies cross the filter during the flood.
+
 = Results
 
 == Enforcement correctness (M3)
 
-All 34 checks pass (@tab-m3).
+All 48 checks pass (@tab-m3), in native XDP mode on veth, on the KVM
+guest and on VirtualBox.
 
 #figure(
   caption: [Policy test suite. Every check passed.],
   table(
     columns: (auto, auto, 1fr),
     table.header[Group][Checks][What they cover],
-    [Layer 1 (XDP)], [5], [allowed source passes; blocked CIDR dropped (ICMP and TCP); denied port dropped; other ports pass],
-    [Layer 2 (cgroup)], [13], [allow-listed cgroup connects, other cgroup gets `EPERM`, also through a v4-mapped IPv6 address; unguarded ports and other networks stay open; a guarded network is closed on every port; host-port bind denied over IPv4 and IPv6, other ports and the other protocol allowed; native IPv6 destinations not guarded (the known gap, asserted as such)],
-    [Counters and log], [7], [every rule's counter moves; connect and bind denials appear in the drop log],
-    [Reload], [9], [removed rules stop matching, kept rules keep matching, the rate limit (20 pps, burst 20) lets fewer than half of a 500 pps burst through (75 and 90 of 200 in two runs), a bad file is rejected and the old policy survives, `fw` keeps running],
+    [Layer 1, IPv4], [5], [allowed source passes; blocked CIDR dropped (ICMP and TCP); denied port dropped; other ports pass],
+    [Layer 1, IPv6], [6], [the same over IPv6; the port rule seen through 3 extension headers; 7 extension headers dropped as evasive],
+    [Layer 2 (cgroup)], [16], [allow-listed cgroup connects, other cgroup gets `EPERM` by port, by network, through a v4-mapped and a native IPv6 address; unguarded ports and other networks stay open; UDP `sendto()` denied and allowed; host-port bind denied over IPv4 and IPv6, other ports and the other protocol allowed],
+    [Counters and log], [10], [each of the 8 rules' counters moves; connect and bind denials appear in the drop log],
+    [Reload], [11], [removed CIDR, CIDR6, connect and bind rules stop matching, a kept rule keeps matching, the rate limit (20 pps, burst 20) lets 50 of a 200-packet 500 pps burst through over IPv4 and IPv6, a bad file is rejected and the old policy survives, `fw` keeps running],
   ),
 ) <tab-m3>
+
+On real containers (@tab-containers) the hooks attach to
+`machine.slice` and the rule names the fetcher's scope, read from the
+container's `/proc/<pid>/cgroup`. All 13 checks passed. The deny log
+showed a cgroup id one level below the scope the rule names, the
+sub-cgroup podman gives `exec`: without the ancestor walk of §3.2 the
+allowed container would have been denied too.
+
+#figure(
+  caption: [Use case B on two podman containers (`fw-fetcher` allowed,
+  `fw-app` not), both without `CAP_NET_RAW`.],
+  table(
+    columns: (1fr, auto, auto),
+    table.header[Check][Expected][Observed],
+    [fetcher connects to the registry, ports 9200 and 9201], [ok], [ok],
+    [app connects to the registry, ports 9200 and 9201], [EPERM], [EPERM],
+    [fetcher / app send UDP to the registry without `connect()`], [ok / EPERM], [ok / EPERM],
+    [app connects over IPv4-mapped IPv6], [EPERM], [EPERM],
+    [app / fetcher bind TCP 9100], [EPERM], [EPERM],
+    [app binds another port], [ok], [ok],
+    [app opens a raw socket], [refused], [refused],
+    [both rules counted], [yes], [yes],
+  ),
+) <tab-containers>
 
 == Cost of the hook (M4, RQ1)
 
@@ -317,6 +411,27 @@ every rate and rule count, 12–14% less at 1 Mpps. The cost per packet
 at 250k pps (about 1.3 µs) is higher than at full speed because each
 poll then finds few packets, so its fixed overhead is shared by fewer.
 
+On a real NIC (@tab-m4-nic), under one `hping3` flood on the KVM
+guest's `virtio_net`, both filters dropped every packet, and native XDP
+did it with 44% less CPU than nftables and less than half its softirq
+time, a wider gap than on veth, as §4.1 predicted. One `hping3` process
+offered only 240 kpps, so neither filter was saturated: the table
+compares CPU at one rate, not maximum rates.
+
+#figure(
+  caption: [The same comparison on a `virtio_net` NIC (KVM guest, 2
+  vCPUs), mean of 3 runs of 10 s (spread under 1 point of CPU). CPU is a
+  share of both vCPUs; the last column divides busy CPU time by
+  packets.],
+  table(
+    columns: (auto, auto, auto, auto, auto, auto),
+    table.header[Mode][Offered (kpps)][CPU busy (%)][Softirq (%)][RTT (ms)][CPU per packet (µs)],
+    [no filter],         [241.2], [36.6], [33.2], [0.043], [3.0],
+    [nftables],          [239.7], [21.2], [16.9], [0.042], [1.8],
+    [`fw` (native XDP)], [242.1], [11.9], [7.7],  [0.049], [1.0],
+  ),
+) <tab-m4-nic>
+
 #figure(
   caption: [Latency, false positives and memory, mean of 5 runs.],
   table(
@@ -326,14 +441,16 @@ poll then finds few packets, so its fixed overhead is shared by fewer.
     [RTT of allowed traffic (µs)], [4.4], [4.4–5.0], [4.6–5.0],
     [Legitimate pings lost during a full-speed flood], [0%], [0%], [0%],
     [Drop-log events lost], [–], [–], [0],
-    [CIDR map memory at 1k / 10k / 100k rules], [–], [#todo[measure]], [52 KB / 520 KB / 5.2 MB],
+    [CIDR map memory at 1k / 10k / 100k rules], [–], [not measured], [52 KB / 520 KB / 5.2 MB],
   ),
 ) <tab-m4-other>
 
 Neither filter adds latency measurable with `ping` (all round-trip
 times are 4–5 µs, within one microsecond of each other), and neither
-dropped any legitimate traffic during a flood. The CIDR map costs
-52 bytes per rule, linear in the rule count.
+dropped any legitimate traffic during a flood (on the NIC, RTTs were
+37–53 µs for all three modes). The CIDR map costs 52 bytes per rule on
+Linux 6.8 and 36 on Linux 7.2, linear in the rule count; the two
+kernels account map memory differently.
 
 #figure(
   caption: [Rule load and update time (ms), mean of 5 runs. `fw`'s times
@@ -353,8 +470,18 @@ dropped any legitimate traffic during a flood. The CIDR map costs
 `fw` loads a rule set 1.8–3.4× faster than `nft` (@tab-m4-update),
 about 3.5 µs per rule. Adding one rule is a full reload in `fw`, so it grows
 with the policy; nftables adds the element incrementally, yet at 100k
-rules it took as long. Both stay under the 1 s target of Assignment \#1.
-#todo[Incremental update in `fw` would make adding a rule independent of the rule count.]
+rules it took as long. Both stay under the 1 s target of Assignment \#1
+on this host; on the 2-vCPU KVM guest a full reload of 100k rules took
+1.5 s, past it. An incremental update would make adding a rule
+independent of the rule count.
+
+#note-box(label: "Which build was measured")[
+  The veth tables were measured on the build before the exploit fixes
+  of §5.4. On the IPv4 path those fixes add one branch on the address
+  family and one array lookup for the global rate limit.
+  #todo[Re-run `bench/run.sh` on the final build and replace the veth
+  tables.]
+]
 
 == Least privilege (M5, RQ2)
 
@@ -377,7 +504,9 @@ rules it took as long. Both stay under the 1 s target of Assignment \#1.
 The firewall meets the Assignment \#1 target: it loads, attaches and
 enforces with `CAP_BPF` and `CAP_NET_ADMIN` and nothing else, even as a
 non-root user (@tab-m5-audit), and either capability alone is refused.
-It reached that result only after a parser rewrite (§6). The audit also
+It reached that result only after a parser rewrite (§6), twice.
+#todo[Re-run `tests/privs.sh` on the final build, whose IPv6 walk also
+reads through `bpf_xdp_load_bytes`.] The audit also
 shows the risk Assignment \#1 described for containers: `CAP_SYS_ADMIN`
 alone is enough, because it implies `CAP_BPF`, `CAP_PERFMON` and the
 network rights @man-capabilities. A container granted `CAP_SYS_ADMIN`
@@ -387,7 +516,7 @@ that undoes it.
 #figure(
   caption: [Map tamper: a second process tries to delete the blocked
   source from the pinned CIDR map while `fw` runs with `CAP_BPF` +
-  `CAP_NET_ADMIN`.],
+  `CAP_NET_ADMIN` and its self-audit off.],
   table(
     columns: (auto, auto, 1fr),
     table.header[Attacker][Route][Result],
@@ -405,13 +534,81 @@ use `bpf()` at all. A process needs to pass both, and a root-uid
 process with `CAP_BPF`, which is less than the firewall itself holds,
 does: it owns the pin files, so file permissions do not stop it, and
 `CAP_BPF` lets it write the map. This is the map-tamper attack of
-@he2023crosscontainer applied to our own firewall. The controller
-neither notices nor repairs it until the next reload.
+@he2023crosscontainer applied to our own firewall. With the self-audit
+on, the controller notices the change within one audit period and
+restores the policy (exploit 4 below), but cannot stop it happening.
+
+== Attacking the firewall (M5)
+
+The test suites are conformance tests: they check that each rule does
+what it says, with well-formed traffic. A review of the code with an
+attacker's eye, after they passed, found ways around the policy they do
+not exercise. We wrote each as an attack and ran it against the first
+complete build (v0.6.0) and the final one (@tab-exploits).
+
+#figure(
+  caption: [Exploits against the first complete build and the final
+  one. All ten checks were open before and closed after.],
+  table(
+    columns: (auto, 1fr, 1fr, 1fr),
+    table.header[\#][Attack][v0.6.0][Final],
+    [1a], [TCP over IPv6 to a denied port], [OPEN: connected], [BLOCKED: timeout],
+    [1b], [denied port hidden behind 7 IPv6 extension headers], [OPEN: 0 / 5 dropped], [BLOCKED: 5 / 5 dropped],
+    [1c], [guarded service reached over native IPv6], [OPEN: IPv6 destinations cannot be guarded], [BLOCKED: EPERM],
+    [2],  [guarded UDP service reached with `sendto()`, no `connect()`], [OPEN: sent], [BLOCKED: EPERM],
+    [3],  [2000 packets from 2000 spoofed sources], [OPEN: 0 / 2000 dropped], [BLOCKED: 1899 / 2000 dropped],
+    [4a], [port rule deleted from `fw_ports`], [OPEN: port reachable], [BLOCKED: repaired],
+    [4b], [connect guard deleted from `fw_cg_guard`], [OPEN: connect allowed], [BLOCKED: allowed for < 2.5 s, then EPERM],
+    [4c], [XDP program detached], [OPEN: blocked source pings], [BLOCKED: re-attached],
+    [4d], [cgroup programs detached (6 links)], [OPEN: connect allowed], [BLOCKED: re-attached],
+    [5],  [blocked source probes while 100k rules load], [OPEN: 59 / 300 replies], [BLOCKED: 0 / 300],
+  ),
+) <tab-exploits>
+
+*1. IPv6.* The first XDP program parsed IPv4 only and passed everything
+else, so a denied port was open over IPv6 (1a), and the layer-2 trie
+held IPv4 only, so no IPv6 destination could be guarded (1c). Parsing
+IPv6 opens a second evasion (1b): extension headers can push the
+transport header beyond any bounded walk. A firewall that stops
+looking must decide, and ours drops, counted apart as evasive:
+legitimate traffic does not chain seven extension headers. The same
+reasoning covers the tiny-fragment case of the code review. On Linux a
+first fragment cannot hide the ports, since a non-last fragment carries
+a multiple of 8 bytes and the kernel discards empty and overlapping
+fragments, but the parser now drops an unreadable TCP or UDP header
+after the CIDR check instead of passing it unchecked.
+
+*2. UDP without `connect()`.* Only `connect4/6` were hooked, and a UDP
+socket that never calls `connect()` sends with `sendto()`, which those
+hooks never see. The `sendmsg4/6` hooks now apply the same policy. Raw
+sockets skip every socket hook; that gap is closed by deployment
+(workloads without `CAP_NET_RAW`, which @tab-containers checks), not by
+code.
+
+*3. Spoofed sources.* Each spoofed source gets a fresh, full per-source
+bucket, so 2000 packets from 2000 sources were not limited at all on
+either build. A global bucket behind the per-source one bounds all
+sources together: with `rate-global 100 100`, 1899 of 2000 were
+dropped. It protects the host, not legitimate clients, who share the
+global budget during such a flood.
+
+*4. Map and link tamper.* `bpftool`, run as root, deleted the port rule
+and the connect guard and detached the XDP program and all six cgroup
+links. On v0.6.0 every change was permanent. With the self-audit, every
+one was repaired within the 2.5 s the test waits, and logged; in three
+of the four the repair landed before the probe that ran right after the
+attack, and in 4b the window is visible.
+
+*5. Startup window.* The first controller attached the programs, then
+loaded the rules: in between, the programs ran on empty maps while the
+firewall looked up. With 100k rules, 59 of 300 probes from a blocked
+source were answered after the XDP program appeared on the interface.
+The rules are now written first; 0 of 300 were answered.
 
 = Development findings
 
 The brief asks for the verifier failures and portability constraints
-we met. Three shaped the result.
+we met. Five shaped the result.
 
 *Verifier: pointer arithmetic needs `CAP_PERFMON`.* The first version
 of the parser computed the L4 header as `ip + ihl * 4`, the usual way.
@@ -436,6 +633,16 @@ same reason. The cost is a minimum kernel of 5.18, where both helpers
 appeared. The lesson for RQ2: a least-privilege deployment constrains
 not only the loader but the program's own code.
 
+*The same rule, met again.* The IPv6 extension-header walk added for
+exploit 1 advanced a packet pointer by each header's length, a
+variable. A privilege check on the KVM guest (Linux 7.2) caught it:
+with `CAP_BPF` + `CAP_NET_ADMIN` the verifier rejected the programs,
+and only adding `CAP_PERFMON` let them load. The walk now carries an
+offset and reads each header with `bpf_xdp_load_bytes`. Least
+privilege is not a property a program keeps once it has it: any change
+to the parser can lose it, which is why the audit belongs in the test
+suite.
+
 *Portability: veth's NAPI path.* On kernel 6.8 veth uses its NAPI poll
 for a packet without XDP only if GRO could merge it, which a packet
 from a sender with TSO enabled never can. Our first benchmark therefore
@@ -445,6 +652,10 @@ sampled at timer ticks and gave contradictory numbers (less CPU at a
 higher rate). Both are fixed in the method of §4.4; we report them
 because they invalidate the naive measurement on a stock kernel.
 
+*Portability: hypervisors.* Native XDP needs driver support, and a
+VM's virtual NIC decides it: VirtualBox offered none we could use
+(§4.1), while QEMU's `virtio_net` attached natively at once.
+
 *Stale pins.* The controller treated "already pinned" as success, so a
 second run over the same pin directory kept running while the pinned
 paths still named the previous run's maps. Tools reading those paths,
@@ -453,38 +664,28 @@ used. The controller now refuses such a directory.
 
 = Security analysis and countermeasures
 
-#todo[Expand and connect to §5 of Assignment \#1 (mitigations).]
+The results map onto the mitigations of Assignment \#1 (§5 there):
+restrict who holds eBPF capabilities, constrain what loaded programs
+may do, and make the policy's integrity observable.
 
-== Known bypasses (code review, not yet fixed)
+== Known bypasses and their status
 
-The test suites are conformance tests: they check that each rule does
-what it says, with well-formed traffic. A review of the code with an
-attacker's eye, after they passed, found bypasses they do not exercise.
-#todo[Fix 1 and 2, add an evasion test per item to `tests/run.sh`
-(failing before the fix, passing after), and report the results here;
-keep 3–6 as limitations or fix them.]
++ *Tiny-fragment attack on `port` rules:* closed. A TCP or UDP header
+  too short for its ports is dropped as evasive after the CIDR check
+  (§5.4, exploit 1).
++ *UDP egress bypass at layer 2:* closed by the `sendmsg` hooks
+  (exploit 2). Raw sockets bypass every socket hook, so workloads must
+  not hold `CAP_NET_RAW`.
++ *IPv6 and VLAN-tagged frames:* IPv6 closed (exploit 1); VLAN-tagged
+  frames still pass layer 1.
++ *Rate limit:* spoofing closed by the global limit (exploit 3); the
+  buckets are still per CPU.
++ *Fail-open:* open. Without `-p`, every program detaches when `fw`
+  exits or crashes.
++ *Map tamper:* detected and repaired within one audit period
+  (exploit 4), not prevented.
 
-+ *Tiny-fragment attack on `port` rules (high).* A first IPv4 fragment
-  cut short before the L4 ports is parsed as "truncated" and passed,
-  without even the CIDR check; its later fragments carry no L4 header
-  and meet only the CIDR check. The kernel reassembles them and the
-  packet reaches the denied port: the classic tiny-fragment evasion.
-  Fix: drop TCP/UDP first fragments too short to hold the ports, and
-  apply the CIDR check to every IPv4 packet before passing anything.
-+ *UDP egress bypass at layer 2 (high).* Only `connect` and `bind` are
-  hooked. A denied workload can `sendto()` a guarded network from an
-  unconnected UDP socket, which never calls `connect()`. Fix: guard
-  `cgroup/sendmsg4` and `sendmsg6` the same way. Raw sockets bypass
-  every socket hook, so workloads must not hold `CAP_NET_RAW`.
-+ *IPv6 and VLAN-tagged frames (high where reachable).* Layer 1 parses
-  only untagged IPv4 and passes everything else. Fix: a fail-closed
-  mode for unparsed traffic, then IPv6 parsing.
-+ *Rate limit (medium).* Per source and per CPU: a flood from spoofed
-  sources gets a full burst per address, and N CPUs allow N× the rate.
-  Fix: a global limit beside the per-source one.
-+ *Fail-open (medium).* Without `-p`, every program detaches when `fw`
-  exits or crashes, so protection ends with the controller.
-+ *Map tamper (medium).* As measured in §5.3.
+== Countermeasures
 
 - *Map tamper by a root-uid process with `CAP_BPF`.* Run the
   controller under a dedicated non-root user (the audit shows it
@@ -493,28 +694,29 @@ keep 3–6 as limitations or fix them.]
   pin maps at all, which removes the path entirely at the cost of
   external inspection. A BPF LSM program guarding `bpf()` map access
   would close the gap for any user @kernel-bpf-lsm.
-- *Detecting tamper.* The controller could re-read its maps
-  periodically and compare them with the rule file, restoring and
-  logging any difference; today only a reload restores the policy.
+- *Detecting tamper.* Implemented: the self-audit compares map digests
+  and attachments every second and restores and logs any difference
+  (exploit 4). An attacker who knows the period can still act inside
+  it; detection bounds the exposure, it does not remove it.
 - *`CAP_SYS_ADMIN` in containers.* Deny it to workloads; with
   `CAP_BPF` and `CAP_NET_ADMIN` available separately since Linux 5.8,
   no part of this firewall needs it. BPF tokens @lwn-bpf-token are the
   emerging way to delegate exactly the rights a program needs to a
   container.
-- *Gaps an attacker could use:* IPv6 traffic passes layer 1, and IPv6
-  destinations are not guarded at layer 2 (§8). The rate limiter is per
-  CPU, so a flood spread over N CPUs gets N times the configured rate.
+- *Gaps an attacker could use:* VLAN-tagged frames pass layer 1 (§8).
+  The rate limiter is per CPU, so a flood spread over N CPUs gets N
+  times the configured rate.
 
 = Limitations
 
 - *Environment:* one host, a veth pair, synthetic /32 rules; see the
   note in §4. Absolute rates do not carry over to a NIC.
-- *IPv6 and VLANs:* layer 1 passes IPv6 and VLAN-tagged frames
-  unfiltered, and layer 2 does not guard native IPv6 destinations
-  (v4-mapped addresses are covered).
-- *Evasion:* the bypasses of §7.1 are open. #todo[Close or keep each.]
-- *Rate limit:* enforced per source and per CPU, not per host, so it
-  does not stop a spoofed-source flood.
+- *VLANs:* layer 1 passes VLAN-tagged frames unfiltered.
+- *Fail-open and tamper:* see §7.1.
+- *Rate limit:* the buckets are per CPU, so the effective limit is the
+  configured rate times the CPUs a source's packets reach.
+- *Identity:* a restarted container gets a new cgroup, and its rules no
+  longer match until the rule file is regenerated and reloaded.
 - *Update model:* adding one rule reloads the whole rule file.
 - *Sampling:* the drop log samples 1 in 1024 drops, which is why no
   events were lost; a full log under flood would lose events, and the
@@ -531,10 +733,13 @@ kernel requirements (Linux ≥ 5.18 with BTF and cgroup v2). The commands
 behind each result:
 
 ```
-make                     # build/fw
-sudo tests/run.sh        # M3: 34 checks
-sudo tests/privs.sh      # M5: 39 checks
-sudo bench/run.sh        # M4: results.csv, summary.md, env.txt
+make && make check                   # build/fw; rule-parser self-check
+sudo tests/run.sh                    # M3: 48 checks
+sudo tests/containers.sh <if> <ip>   # use case B on podman
+sudo tests/privs.sh                  # M5: privilege audit and map tamper
+sudo tests/exploits.sh               # M5: ten exploits (FW=<old build> for "before")
+sudo bench/run.sh                    # M4 on veth: results.csv, summary.md, env.txt
+sudo bench/nic.sh <if> <src> <peer>  # M4 on a NIC, under an external flood
 ```
 
 The benchmark run reported here is kept in `results/m4-20261205/`
@@ -554,28 +759,37 @@ gap it finds, and report the result with the commit hash it ran
 
 = Ethical and legal considerations
 
-Every flood, scan and tamper attempt ran on our own machine, between
-network namespaces and cgroups we created, with no traffic leaving the
-host. The rule sets use 198.18.0.0/15 and 203.0.113.0/24, which are
+Every flood, scan, exploit and tamper attempt ran on our own machines,
+between network namespaces, cgroups, containers and virtual machines we
+created, with no traffic leaving them. The exploits target our own
+firewall and are published with their fixes. The rule sets use 198.18.0.0/15 and 203.0.113.0/24, which are
 reserved for benchmarking and documentation. No third-party system was
 involved.
 
 = Conclusion
 
-#todo[Write; one paragraph per research question.]
-
 *RQ1.* On one core, dropping at XDP costs 24–35% less than nftables at
 its earliest hook, the advantage grows with the policy because the
-LPM-trie lookup does not, and neither adds latency or drops legitimate
-traffic. The cgroup layer enforces workload policy that no packet field
-expresses: all 13 layer-2 checks pass, one of which asserts the known
-IPv6 gap.
+LPM-trie lookup does not; on a real NIC, where XDP runs before the
+packet buffer exists, the same flood cost 44% less CPU. Neither adds
+latency or drops legitimate traffic. The cgroup layer enforces workload
+policy that no packet field expresses, on real containers, as long as
+every socket call that can reach a network is hooked and the workload
+cannot build its own packets.
 
 *RQ2.* The firewall runs with exactly `CAP_BPF` and `CAP_NET_ADMIN`,
 even without root, once its parser avoids what the verifier reserves
 for `CAP_PERFMON`. Least privilege does not protect the policy, though:
 a root-uid process with `CAP_BPF` alone rewrote it through the pinned
-maps, and `CAP_SYS_ADMIN` alone could run the whole firewall.
+maps, and `CAP_SYS_ADMIN` alone could run the whole firewall. The
+self-audit turns that silent rewrite into a logged one, repaired within
+a second.
+
+The attacks that worked against our first complete build were not
+exotic. They used another address family, another system call, another
+source address, or the order of two lines in `main()`. Each was closed
+by applying the same policy to the path it missed, and each now has a
+test that shows it before and after.
 
 #pagebreak()
 
