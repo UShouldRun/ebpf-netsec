@@ -1,0 +1,319 @@
+<h1>eBPF presentation guide: Assignment #2</h1>
+
+<ul>
+<li><strong>Deck:</strong> <code>report/slides2.pdf</code> (source <code>report/slides2.typ</code>), 17 slides.</li>
+<li><strong>Timing:</strong> no time limit found in the course materials, so timings assume 15 minutes. Scale them if yours differs.</li>
+<li><strong>Speakers:</strong> A, B and C are only a suggestion: A opens and closes, B covers design and the cost results, C covers privilege and attacks.</li>
+<li><strong>Sources:</strong> every number comes from <code>report/report2.typ</code> and <code>results/</code>. <code>(our reasoning)</code> marks an explanation the report does not make; present it as yours.</li>
+</ul>
+
+
+<h2>What RQ1 and RQ2 mean</h2>
+
+<p>RQ stands for &ldquo;research question&rdquo;. The slides keep the report&rsquo;s labels, RQ1 and RQ2, and say in plain words next to them what each asks (<strong>RQ1, cost</strong> and <strong>RQ2, privilege</strong>). Say the plain question aloud the first time, because the label alone means nothing to the audience.</p>
+
+<table>
+<thead>
+<tr>
+<th> Label </th>
+<th> Question in plain words </th>
+<th> Short answer </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> RQ1 </td>
+<td> Is blocking packets at XDP, in the driver, cheaper than nftables with the same rules, and does it stay cheap as rules grow? Can container rules, which no packet field expresses, be enforced at the cgroup socket hooks? </td>
+<td> Yes: 20–44% less CPU per packet, flat from 1k to 100k rules, 49% less CPU on a real NIC. Yes, on real podman containers. </td>
+</tr>
+<tr>
+<td> RQ2 </td>
+<td> Can it run with only the permissions it needs, and what can an attacker with some of those permissions do to it? </td>
+<td> It runs with <code>CAP_BPF</code> + <code>CAP_NET_ADMIN</code>, even without root. But an attacker with less than that could rewrite the rules until we stopped pinning the maps. </td>
+</tr>
+</tbody>
+</table>
+
+
+<h2>The whole talk in three sentences</h2>
+
+<ol>
+<li><strong>RQ1:</strong> dropping at XDP costs a fifth to two fifths less CPU than nftables, and the cost does not grow with the number of rules.</li>
+<li><strong>RQ2:</strong> the firewall runs with two capabilities and no root, but needing few permissions did not protect its rules; we had to change how it stores them.</li>
+<li><strong>Attacks:</strong> all eight attacks on our own firewall used a path the rules did not cover yet, and each is now a test.</li>
+</ol>
+
+
+<h2>Never say</h2>
+
+<table>
+<thead>
+<tr>
+<th> Don&rsquo;t say </th>
+<th> Say instead </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> XDP is 49% faster </td>
+<td> 49% <em>less CPU</em> at one flood rate (700 kpps) that neither filter found hard. It is not a top-speed comparison. </td>
+</tr>
+<tr>
+<td> 20–44% on a real network card </td>
+<td> 20–44% is per packet on veth (the virtual cable). On the NIC we only compared CPU at one rate. </td>
+</tr>
+<tr>
+<td> All eight attacks are blocked now </td>
+<td> All are stopped or undone. Attack 4 (deleting rules, detaching programs) still works and is repaired within seconds. </td>
+</tr>
+<tr>
+<td> The self-check prevents tampering </td>
+<td> It <em>repairs</em> within a second for attachments, within 25 s for a 100k-rule map. Detection bounds the exposure. </td>
+</tr>
+<tr>
+<td> The maps are pinned </td>
+<td> Only the links are pinned. The maps are reachable only by id, which needs <code>CAP_SYS_ADMIN</code>. </td>
+</tr>
+<tr>
+<td> Least privilege protects the policy </td>
+<td> It didn&rsquo;t: a root-uid process with only <code>CAP_BPF</code> rewrote it through pinned maps (v1.0.7). </td>
+</tr>
+<tr>
+<td> The firewall blocks raw sockets </td>
+<td> Raw sockets skip every socket hook. Deployment closes that gap: containers without <code>CAP_NET_RAW</code>. </td>
+</tr>
+<tr>
+<td> We gave it <code>CAP_PERFMON</code> </td>
+<td> We avoided <code>CAP_PERFMON</code> by rewriting the parser, because it would also let programs leak kernel pointers. </td>
+</tr>
+<tr>
+<td> It&rsquo;s a verifier bug </td>
+<td> It&rsquo;s Spectre v1 hardening, working as designed. </td>
+</tr>
+<tr>
+<td> The drop log records every drop </td>
+<td> It samples 1 in 1024 drops; lost events are counted. </td>
+</tr>
+<tr>
+<td> It always fails closed </td>
+<td> Only when it can pin to <code>/sys/fs/bpf</code>. Otherwise it warns and fails open. <code>SIGTERM</code> removes it on purpose. </td>
+</tr>
+<tr>
+<td> XDP&rsquo;s cost never depends on the rules </td>
+<td> Flat from 1k to 100k <em>single-address (/32)</em> rules. Mixed prefix lengths weren&rsquo;t measured. </td>
+</tr>
+<tr>
+<td> nftables is slow </td>
+<td> nftables is also 3–4× cheaper than no filter. The gap to XDP is about 100 ns per packet on the host. </td>
+</tr>
+<tr>
+<td> We tested multi-core receive </td>
+<td> One flow, received on one core. </td>
+</tr>
+</tbody>
+</table>
+
+
+<h2>Slide by slide</h2>
+
+<h3>1. Title (A, 15 s)</h3>
+
+<p>&ldquo;Last time we surveyed eBPF for network security. This time we built a firewall with it and measured it.&rdquo;</p>
+
+<h3>2. What we built, and the two questions (A, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;Our prototype is a firewall written in eBPF with two layers. The first drops attack packets as soon as the network card hands them to the kernel. The second limits which containers may open connections. It answers two questions from our first report. RQ1, research question 1, is about cost: is blocking that early cheaper than nftables, the standard Linux firewall, with the same rules? RQ2 is about privilege: can it run without full root, and what can an attacker with some of those permissions do to it?&rdquo;</p>
+
+<p>Say &ldquo;RQ means research question&rdquo; once here; after that, &ldquo;RQ1&rdquo; and &ldquo;RQ2&rdquo; are enough.</p>
+
+<h3>3. Terms (A, 30 s)</h3>
+
+<p>Don&rsquo;t read the table. <strong>Say:</strong> &ldquo;These are the terms we&rsquo;ll use. The ones that matter most: XDP is the earliest hook, in the driver. A map is a table in the kernel where our rules live. A capability is one slice of root&rsquo;s power.&rdquo;</p>
+
+<h3>4. How the firewall is put together (A, 1 min)</h3>
+
+<p>Point at the diagram from bottom left: packets come from the traffic VM into the NIC driver and meet the XDP program. Then point at the top right: container calls go down into the cgroup hooks.</p>
+
+<p><strong>Say:</strong> &ldquo;Both layers read the same maps, which the controller fills from a rule file. The controller can change the rules without reloading any program. The dashed box at the bottom right is the pinned links. They keep the firewall attached if the controller crashes. The maps are <em>not</em> pinned, and slide 13 explains why.&rdquo;</p>
+
+<h3>5. Layer 1 (A, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;Four rule types. <code>cidr</code> blocks an address range, <code>port</code> closes a port, <code>rate</code> limits each sender, and <code>rate-global</code> limits all senders together, which stops floods from fake addresses. The parser reads IPv4, IPv6 and VLAN-tagged packets. A packet built to hide its port, for example behind seven IPv6 option headers, is dropped as evasive: normal traffic never does that.&rdquo;</p>
+
+<table>
+<thead>
+<tr>
+<th> Term </th>
+<th> Plain meaning </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> LPM trie </td>
+<td> The map type for address ranges: finds the longest matching prefix </td>
+</tr>
+<tr>
+<td> Per /64 </td>
+<td> IPv6 senders are rate-limited per /64, because one host controls a whole /64 </td>
+</tr>
+<tr>
+<td> Evasive </td>
+<td> Dropped because the firewall can&rsquo;t find the port within its bounded parse </td>
+</tr>
+</tbody>
+</table>
+
+
+<h3>6. Layer 2 and the controller (B, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;Layer 2 never sees packets. It sees the system call, <code>connect</code>, <code>sendto</code> or <code>bind</code>, together with the container that made it. A <code>connect</code> rule makes a network guarded: only the named container may reach it, and every other container gets <code>EPERM</code>. The controller keeps that policy in force. It writes the rules before attaching, so there is no unprotected moment. A reload is all-or-nothing, the firewall survives a crash, and every second it checks that nothing changed and repairs what did.&rdquo;</p>
+
+<p><strong>Why the ancestor walk?</strong> podman runs each <code>podman exec</code> in a sub-cgroup of the container&rsquo;s scope, so the rule must also match the scope&rsquo;s children. Without it the allowed container was denied too.</p>
+
+<h3>7. In the code (B, 45 s)</h3>
+
+<p><strong>Left:</strong> &ldquo;This is the real rule file from our test suite: one rule per line, and <code>kill -HUP</code> reloads it.&rdquo;</p>
+
+<p><strong>Right:</strong> &ldquo;This is the rate limiter. Each sender has one timestamp, <code>tat</code>, the earliest time its next packet is allowed. Every CPU updates it with one atomic compare-and-swap, so no lock is needed. A flood spread over four CPUs used to get four times the limit. Now it gets one.&rdquo; (That was attack 7.)</p>
+
+<p>The algorithm is GCRA (generic cell rate algorithm), from ATM traffic shaping. Name it only if asked.</p>
+
+<h3>8. How we measured (B, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;We flood the machine from a blocked address and measure how much CPU time the receiving core spends on each packet it drops. We use the same rules three ways: no filter, nftables, and our firewall. We gave nftables its best case, its earliest hook (<code>netdev</code> ingress) and its set type for address ranges. We tested with one thousand to one hundred thousand rules, and repeated every run five times.&rdquo;</p>
+
+<p><strong>The yellow box matters:</strong> on the virtual cable, the kernel has already built its packet structure before XDP runs, so XDP pays for it too. On a real card it doesn&rsquo;t, which is why the NIC gap is wider.</p>
+
+<table>
+<thead>
+<tr>
+<th> Term </th>
+<th> Plain meaning </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> veth </td>
+<td> A virtual Ethernet cable between two network namespaces on one machine </td>
+</tr>
+<tr>
+<td> <code>sk_buff</code> </td>
+<td> The kernel&rsquo;s structure for one packet. XDP on a real NIC runs before it is allocated. </td>
+</tr>
+<tr>
+<td> <code>pktgen</code> </td>
+<td> The kernel&rsquo;s own packet generator, used for the flood </td>
+</tr>
+</tbody>
+</table>
+
+
+<h3>9. Correctness (B, 30 s)</h3>
+
+<p><strong>Say:</strong> &ldquo;Before measuring cost, we checked that it enforces the rules. All 48 tests pass, both what must pass and what must be blocked. On two real podman containers all 13 checks pass: only the fetcher reaches the registry.&rdquo;</p>
+
+<h3>10. RQ1 answer (B, 1.5 min)</h3>
+
+<p>Read the &ldquo;XDP saves&rdquo; column, then the bullets.</p>
+
+<p><strong>Say:</strong> &ldquo;On the laptop, XDP needs 20 to 24 percent less CPU per dropped packet than nftables. In the VM it needs 27 to 44 percent less. On the VM&rsquo;s network card, at the same flood, it used half the CPU. More importantly, XDP&rsquo;s cost is flat: one hundred thousand rules cost the same as one thousand, while nftables gets slower as rules grow. Neither filter slowed normal traffic or dropped legitimate pings.&rdquo;</p>
+
+<p><strong>Why is XDP flat?</strong> The trie lookup walks the address bits, so its cost depends on the address length, not on the number of rules (our reasoning). We only measured /32 rules.</p>
+
+<p><strong>Why is the VM gap wider than the laptop&rsquo;s?</strong> nftables' cost grew 30% with the rules on Linux 7.2 (VM) but only 3% on Linux 6.8 (laptop). We didn&rsquo;t isolate why.</p>
+
+<h3>11. What the protection costs (B, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;The self-check isn&rsquo;t free. Checking every rule every second took 18 percent of a core at one hundred thousand rules, more than XDP saved. We now check at most 4096 entries a second and continue there the next second. That&rsquo;s under 1 percent of a core, and a changed rule is found within 25 seconds instead of one. Attachments are still checked every second. Fixing the eight attacks made XDP about 9 percent slower, and it&rsquo;s still 20 to 24 percent cheaper than nftables.&rdquo;</p>
+
+<p>If asked why the slower map check is acceptable: changing the maps now needs <code>CAP_SYS_ADMIN</code>, so an attacker who can do it already holds more than the firewall does.</p>
+
+<h3>12. RQ2: two capabilities (C, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;RQ2. The firewall runs with exactly two capabilities, <code>CAP_BPF</code> and <code>CAP_NET_ADMIN</code>, even as the unprivileged user <code>nobody</code>. Either one alone is refused. The warning is in the yellow box: <code>CAP_SYS_ADMIN</code> alone is also enough, because it includes them. So a container given <code>CAP_SYS_ADMIN</code> for any unrelated reason could load this firewall, or one that undoes it.&rdquo;</p>
+
+<h3>13. RQ2: few permissions do not protect the rules (C, 1 min)</h3>
+
+<p><strong>This is the key slide for RQ2.</strong></p>
+
+<p><strong>Say:</strong> &ldquo;Running with few permissions is not the same as being safe. An earlier version saved the rule tables as files under <code>/sys/fs/bpf</code>. A process running as the root user, holding only <code>CAP_BPF</code>, owned those files, opened them and deleted our rules. That&rsquo;s less than the firewall itself holds. It&rsquo;s the map-tamper attack from He et al., which we covered last time, applied to our own firewall. The fix: save only the attachments, so the firewall survives a crash, and never the tables. Without a file, the tables can only be opened by id, which needs <code>CAP_SYS_ADMIN</code>.&rdquo;</p>
+
+<p><strong>What&rsquo;s left open:</strong> that same process can still detach the XDP program through its pinned link. The self-check re-attaches it within a second, but can&rsquo;t stop it happening.</p>
+
+<h3>14. Attacking our own firewall (C, 1.5 min)</h3>
+
+<p>Don&rsquo;t read every row. Pick three:</p>
+
+<ul>
+<li><strong>2:</strong> &ldquo;UDP can send without <code>connect()</code>, so the <code>connect</code> hook never saw it. We added the <code>sendmsg</code> hooks.&rdquo;</li>
+<li><strong>5:</strong> &ldquo;The first version attached the programs, then loaded the rules. During a 100k-rule load, 59 of 300 probes got through. Now the rules are written first, and none get through.&rdquo;</li>
+<li><strong>8:</strong> &ldquo;Killing the process removed the firewall. Now the links are pinned and it keeps enforcing.&rdquo;</li>
+</ul>
+
+
+<p><strong>Say:</strong> &ldquo;None of these was exotic: another address family, another frame format, another system call, more CPUs, the order of two lines in <code>main()</code>. Each was fixed by applying the same rule to the path it missed, and each attack is now a test that shows it before and after.&rdquo; Before = the build each attack was found on (v0.6.0 for 1–5, v1.0.7 for 6–8).</p>
+
+<p><strong>Attack 4 is repaired, not prevented. Say so:</strong> &ldquo;Deleting rules or detaching programs still works for an attacker with enough privilege. The firewall notices and undoes it, within a second for programs and within about 2.5 seconds in our test for rules. That&rsquo;s why the title says <em>stopped or undone</em>.&rdquo; This matches slide 13, where a root-uid process with <code>CAP_BPF</code> can still detach the XDP program. Attack 3 is limited, not stopped entirely: 1899 of 2000 spoofed packets were dropped, and the rest are what the global rate allows.</p>
+
+<h3>15. The kernel&rsquo;s checker forced a rewrite (C, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;This error is from the verifier. Our parser computed where the port sits by adding a variable to a packet pointer. As root that loads. With only our two capabilities it&rsquo;s refused, because that kind of arithmetic is a Spectre risk. Only <code>CAP_PERFMON</code> lifts the check, and <code>CAP_PERFMON</code> also lets a program leak kernel addresses. So we didn&rsquo;t grant it: we read the packet with a kernel helper that checks bounds itself. The problem came back twice, and an older kernel refused a loop the newer one accepted. The lesson is that needing few permissions isn&rsquo;t permanent, so the permission test runs on every build, on the oldest kernel we support.&rdquo;</p>
+
+<p>Requires Linux ≥ 5.18 for <code>bpf_xdp_load_bytes</code>.</p>
+
+<h3>16. Deploy and limits (C, 45 s)</h3>
+
+<p><strong>Say:</strong> &ldquo;To deploy it, run it as its own non-root user with the two capabilities, and give containers no <code>CAP_BPF</code>, no <code>CAP_SYS_ADMIN</code> and no raw sockets. Our limits: top speed was measured only on the virtual cable, with one flow on one core. A detached program is repaired, not prevented. A restarted container gets a new cgroup, so its rules need a reload. Finally, a fresh Ubuntu VM following only our README builds it and passes all the tests.&rdquo;</p>
+
+<h3>17. Conclusion (A, 45 s)</h3>
+
+<p>Read the four bullets, then: &ldquo;Questions?&rdquo;</p>
+
+<h2>Likely questions</h2>
+
+<h3>RQ1, cost</h3>
+
+<ul>
+<li><strong>Why not tc?</strong> tc runs after the kernel has allocated the <code>sk_buff</code>, so every dropped packet has already paid for it. XDP runs before that on a real NIC.</li>
+<li><strong>Is the nftables comparison fair?</strong> It&rsquo;s nftables' best case: the <code>netdev</code> ingress hook, before the IP stack, with an interval set for address ranges. On the NIC run it used a prerouting chain at priority -300.</li>
+<li><strong>Why not measure top speed on the NIC?</strong> At 700 kpps XDP used about half a vCPU and nftables about one. A generator that could saturate them was beyond our host.</li>
+<li><strong>What about latency?</strong> Ping round trips were 4.8–5.6 µs on the host with any mode, within run-to-run noise.</li>
+<li><strong>Memory?</strong> 52 bytes per rule on Linux 6.8 (36 on 7.2), 5.2 MB at 100k rules.</li>
+<li><strong>Loading rules?</strong> 100k rules load in 0.55 s, against 0.74 s for nftables. Adding one rule reloads the whole file (0.66 s at 100k), while nftables adds the single element (0.51 s). Incremental updates are future work.</li>
+<li><strong>Does the global rate limit hurt real clients?</strong> Yes, during a spoofed flood legitimate clients share the global budget. It protects the host, not the clients.</li>
+</ul>
+
+
+<h3>RQ2, privilege</h3>
+
+<ul>
+<li><strong>Why not use a BPF LSM program to stop the detach?</strong> It would need the <code>bpf</code> LSM enabled at boot (it isn&rsquo;t on stock Ubuntu 24.04) and <code>CAP_PERFMON</code> or more to load, so we&rsquo;d lose the least-privilege result. It&rsquo;s listed as future work.</li>
+<li><strong>Why not attach XDP through netlink, without a link?</strong> For XDP that works: no file to open, and detaching needs <code>CAP_NET_ADMIN</code>. For cgroup programs, a restarted controller couldn&rsquo;t remove the dead run&rsquo;s programs. Fail-closed and tamper-proof pull against each other there.</li>
+<li><strong>Can full root defeat it?</strong> Yes. Full root is out of scope for any firewall on the same host.</li>
+<li><strong>What does <code>/sys/fs/bpf</code> mode 1700 do?</strong> Only its owner (root) can open entries, so <code>nobody</code> with <code>CAP_BPF</code> is refused. A root-uid process isn&rsquo;t.</li>
+<li><strong>What about BPF tokens?</strong> The emerging way to delegate exactly the rights a program needs to a container. We didn&rsquo;t use them.</li>
+</ul>
+
+
+<h3>Design</h3>
+
+<ul>
+<li><strong>Is layer 1 stateful?</strong> No: it filters on source, port and rate. There&rsquo;s no connection tracking (from the rule list).</li>
+<li><strong>Fragments?</strong> Non-first fragments carry no ports, so only the CIDR rule applies to them. A first fragment too short to hold the ports is dropped as evasive.</li>
+<li><strong>Why 4096 entries per check?</strong> It caps one check at about 7 ms and under 1% of a core. A 100k-rule policy is fully checked every 25 s.</li>
+<li><strong>How do you know which container made the call?</strong> The cgroup id of the calling process, plus its ancestors (<code>bpf_get_current_ancestor_cgroup_id</code>).</li>
+<li><strong>Why did it work on Linux 7.2 but fail on 6.8?</strong> Without <code>CAP_PERFMON</code>, 6.8&rsquo;s verifier also explores the speculative path of each loop exit and gave up after 8193 jumps. 7.2 places a speculation barrier instead. We unrolled the loop.</li>
+</ul>
+
+
+<h2>Known differences between deck and report</h2>
+
+<ul>
+<li><strong>Slide 4&rsquo;s diagram</strong> (<code>report/figures/architecture2.svg</code>) shows the final build: maps not pinned, pinned links, <code>sendmsg</code> hooks, and shared rate buckets. The report&rsquo;s figure (<code>architecture.svg</code>) is still the Assignment #1 design, with &ldquo;BPF maps (pinned)&rdquo;. If asked, say the report figure shows the original proposal and the slide shows the final build.</li>
+<li>The slides round some numbers: 547 ms → 0.55 s, 660 ms → 0.66 s, 506 ms → 0.51 s.</li>
+</ul>
+
+
+<h2>If you don&rsquo;t know an answer</h2>
+
+<p>&ldquo;We didn&rsquo;t measure that, so I don&rsquo;t want to guess. What we did measure is&hellip;&rdquo; Then go back to the nearest number on slide 10, 11 or 13.</p>
