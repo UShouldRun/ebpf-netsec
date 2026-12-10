@@ -103,7 +103,7 @@ The algorithm is GCRA (generic cell rate algorithm), from ATM traffic shaping. N
 
 ### 10. RQ1 answer (B, 1.5 min)
 
-Read the "XDP saves" column, then the bullets.
+Point at the two veth charts first: the amber nftables bars grow with the rules, the blue XDP bars don't. Then the network-card chart on the right, then the bullets.
 
 **Say:** "On the laptop, XDP needs 20 to 24 percent less CPU per dropped packet than nftables. In the VM it needs 27 to 44 percent less. On the VM's network card, at the same flood, it used half the CPU. More importantly, XDP's cost is flat: one hundred thousand rules cost the same as one thousand, while nftables gets slower as rules grow. Neither filter slowed normal traffic or dropped legitimate pings."
 
@@ -112,6 +112,8 @@ Read the "XDP saves" column, then the bullets.
 **Why is the VM gap wider than the laptop's?** nftables' cost grew 30% with the rules on Linux 7.2 (VM) but only 3% on Linux 6.8 (laptop). We didn't isolate why.
 
 ### 11. What the protection costs (B, 1 min)
+
+Point at the 100k row of the chart: the long amber bar is checking everything every second, the short blue one is the current check.
 
 **Say:** "The self-check isn't free. Checking every rule every second took 18 percent of a core at one hundred thousand rules, more than XDP saved. We now check at most 4096 entries a second and continue there the next second. That's under 1 percent of a core, and a changed rule is found within 25 seconds instead of one. Attachments are still checked every second. Fixing the eight attacks made XDP about 9 percent slower, and it's still 20 to 24 percent cheaper than nftables."
 

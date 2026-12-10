@@ -1,0 +1,124 @@
+<h1>Guia de apresentação: hooks e conclusão</h1>
+
+<h2>Slide 4: Hook points (cerca de 3 min)</h2>
+
+<h3>Abertura</h3>
+
+<blockquote><p>&ldquo;A mesma maquinaria do eBPF pode ser ligada a pontos muito diferentes do kernel. O ponto escolhido decide o que o programa consegue ver, o que consegue fazer e quanto custa cada decisão. Por isso, escolher o hook é uma decisão de segurança.&rdquo;</p></blockquote>
+
+<h3>O caminho de um pacote (desenhar ou apontar)</h3>
+
+<p><code>XDP (driver) → alocação do sk_buff → tc → Netfilter → socket</code></p>
+
+<blockquote><p>&ldquo;O XDP corre primeiro, no driver, sobre a frame em bruto. Depois, o kernel aloca um <code>sk_buff</code>, a estrutura de metadados desse pacote. A seguir vem o tc, antes dos hooks do Netfilter que usámos no Lab 3, e o socket fica no fim. Cada passo sabe mais sobre o pacote, mas também já gastou mais com ele.&rdquo;</p></blockquote>
+
+<h3>As outras linhas da tabela</h3>
+
+<blockquote><p>&ldquo;Os hooks de cgroup e socket veem as operações de socket de um workload, como <code>connect</code> e <code>bind</code>. Os kprobes e tracepoints estão fora do caminho do pacote e observam funções do kernel, sobretudo para monitorização. O BPF LSM liga-se às verificações de permissões do kernel e devolve permitir ou negar.&rdquo;</p></blockquote>
+
+<h3>A regra</h3>
+
+<blockquote><p>&ldquo;A regra é esta: ligamos o programa onde a informação de que precisamos passa a existir.&rdquo;</p></blockquote>
+
+<h3>Caso de uso A: DDoS</h3>
+
+<blockquote><p>&ldquo;Num ataque DDoS, os pacotes de lixo podem ser identificados pelos bytes do cabeçalho, por isso o XDP já tem tudo o que precisa. O que decide é o custo por pacote. O XDP descarta antes de o <code>sk_buff</code> ser alocado, enquanto o tc paga essa alocação em cada pacote.&rdquo;</p></blockquote>
+
+<h3>Caso de uso B: controlo de contentores</h3>
+
+<blockquote><p>&ldquo;Agora, a política: só o contentor de image-fetch pode ligar-se à rede do registry. A informação &lsquo;que contentor fez isto?&rsquo; não existe no XDP e, além disso, um <code>connect</code> de saída nunca passa pelo XDP, porque este está no caminho de receção. A camada de socket tem o contexto do cgroup, por isso a decisão fica aí. O BPFContain leva esta ideia mais longe, até aos hooks LSM.&rdquo;</p></blockquote>
+
+<h3>Como escolher o hook numa pergunta nova</h3>
+
+<p>Responder sempre por esta ordem: &ldquo;O evento é X, acontece em Y, logo o hook é Z.&rdquo;</p>
+
+<table>
+<thead>
+<tr>
+<th> Evento a decidir </th>
+<th> Onde acontece </th>
+<th> Hook </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> Chegou um pacote e os cabeçalhos bastam </td>
+<td> Driver </td>
+<td> XDP </td>
+</tr>
+<tr>
+<td> Pacote em que importa o contexto da stack ou a saída </td>
+<td> Depois de existir o <code>sk_buff</code> </td>
+<td> tc </td>
+</tr>
+<tr>
+<td> Um workload faz uma operação de socket </td>
+<td> Camada de socket </td>
+<td> cgroup/socket </td>
+</tr>
+<tr>
+<td> Observar o que faz uma função do kernel </td>
+<td> Nessa função </td>
+<td> kprobe/tracepoint </td>
+</tr>
+<tr>
+<td> Um processo pede algo sensível e pode ser recusado </td>
+<td> Verificação de permissões </td>
+<td> BPF LSM </td>
+</tr>
+</tbody>
+</table>
+
+
+<p>Exemplo: &ldquo;Um contentor não pode abrir <code>/etc/shadow</code>.&rdquo; O evento é abrir um ficheiro, não há pacote nem socket, e tem de ser negado, logo o hook é BPF LSM.</p>
+
+<h3>O que convém saber</h3>
+
+<ul>
+<li><strong><code>sk_buff</code>:</strong> pertence a um único pacote e é libertado com ele. Os contadores por origem ficam em maps.</li>
+<li><strong>Veredictos do XDP:</strong> drop, pass, TX (reenviar pela mesma placa) e redirect. Não serve só para descartar.</li>
+<li><strong>cgroup:</strong> mecanismo do Linux que agrupa processos. Os contentores assentam nele, e é por isso que identifica o workload.</li>
+<li><strong>kprobe vs tracepoint:</strong> o kprobe liga-se a quase qualquer função do kernel, mas não é estável entre versões. O tracepoint é um evento fixo e estável.</li>
+</ul>
+
+
+<h3>Perguntas prováveis</h3>
+
+<ul>
+<li><strong>Porque não usar XDP para tudo?</strong> &ldquo;É barato em parte porque salta trabalho. Não tem conntrack, NAT nem identidade de processo, e as regras ESTABLISHED/RELATED do Lab 3 dependem desse tipo de estado.&rdquo;</li>
+<li><strong>O XDP para qualquer DDoS?</strong> &ldquo;Não. O pacote tem de chegar à máquina. O XDP protege o CPU do servidor, mas não ajuda se a ligação a montante já estiver saturada.&rdquo;</li>
+<li><strong>Os kprobes só observam?</strong> &ldquo;Sobretudo observam, mas o Tetragon usa <code>bpf_send_signal</code> e <code>bpf_override_return</code> a partir destes hooks para agir.&rdquo;</li>
+</ul>
+
+
+<h2>Slide 9: Conclusão (cerca de 1 min)</h2>
+
+<blockquote><p>&ldquo;Ficam três conclusões.</p>
+
+<p>Primeira: o hook é a decisão de segurança. A mesma maquinaria dá filtragem de pacotes no XDP, políticas por workload na camada de socket e controlo de permissões no BPF LSM. O que escolhe o hook é a pergunta a que queremos responder.</p>
+
+<p>Segunda: os sistemas de produção e de investigação são feitos das mesmas peças. O que os separa não é a capacidade, mas quem escreve a política e define a identidade.</p>
+
+<p>Terceira: o próprio substrato é superfície de ataque. O verificador é confiado, não provado: faz parte da TCB, e cresce à medida que o eBPF cresce. Além disso, os ataques entre contentores funcionam sem qualquer bug no kernel, porque os hooks de tracing não respeitam namespaces.</p>
+
+<p>No Assignment 2 vamos testar deteção com privilégios reduzidos, publicando todos os números, incluindo a taxa de falsos positivos.</p>
+
+<p>Obrigado. Alguma pergunta?"</p></blockquote>
+
+<h3>Cuidados</h3>
+
+<ul>
+<li><strong>O slide diz &ldquo;same bytecode&rdquo;:</strong> dizer &ldquo;a mesma maquinaria&rdquo;, porque cada programa é construído para um tipo de hook específico.</li>
+<li><strong>TCB:</strong> &ldquo;componentes que temos de assumir que funcionam como esperado&rdquo; (Week 3, p. 5). Não significa provado formalmente.</li>
+<li><strong>Não exagerar a crítica:</strong> TCB não quer dizer que a confiança seja injustificada (Week 3, p. 7). A preocupação é o tamanho e o crescimento do verificador.</li>
+<li><strong>O protótipo só deteta:</strong> o kernel recolhe os dados, o detetor em user space decide e apenas levanta um alerta. Não bloqueia nada.</li>
+</ul>
+
+
+<h3>Perguntas prováveis</h3>
+
+<ul>
+<li><strong>Um verificador perfeito resolvia tudo?</strong> &ldquo;Não. No ataque de He et al., o verificador fez bem o seu trabalho. A defesa está na camada de privilégios.&rdquo;</li>
+<li><strong>O vosso detetor não tem os privilégios contra os quais avisam?</strong> &ldquo;Em parte, sim. <code>CAP_BPF</code> + <code>CAP_PERFMON</code> chegam para leituras e negação de serviço, mas bloqueiam <code>bpf_probe_write_user</code> e <code>bpf_map_get_fd_by_id</code> (He, pp. 4–5). O risco diminui, mas não desaparece.&rdquo;</li>
+</ul>
+

@@ -49,6 +49,24 @@
 
 #let small(body) = text(fill: muted, size: 13pt)[#body]
 
+// bar charts, one scale per chart: amber = nftables or the old way, blue = fw
+#let amber = rgb("#c27a1a")
+#let swatch(c, t) = box[#box(width: 0.4cm, height: 0.4cm, fill: c, radius: 1.5pt, baseline: 0.05cm) #h(3pt) #text(size: 13pt, t)]
+#let bars(rows, max, label-width: 1.7cm) = {
+  set text(size: 13pt)
+  grid(columns: (label-width, 1fr), row-gutter: 0.45em, column-gutter: 0.3em, align: (right + horizon, left + horizon),
+    ..rows.map(((lab, series)) => (
+      text(fill: muted, lab),
+      stack(spacing: 2pt, ..series.map(((v, c, shown)) => box(height: 0.42cm, {
+        box(width: 75% * (v / max), height: 0.42cm, fill: c, radius: (right: 2pt))
+        h(4pt)
+        box(height: 0.42cm, align(horizon, shown))
+      }))),
+    )).flatten(),
+  )
+}
+#let charttitle(t, unit) = [#text(weight: "bold", fill: primary, size: 14pt)[#t] \ #small[#unit] #v(0.2em)]
+
 // ══ 1. Title ══
 #v(2.5em)
 #align(center)[
@@ -271,19 +289,38 @@ return true;   /* too contended: a flood */
 
 // ══ 10. RQ1 ══
 #slide[RQ1 answer: yes, XDP is cheaper, and stays cheap][
-  #tbl(
-    columns: (1fr, auto, auto, auto, auto, 1fr),
-    table.header(th[Setup], th[Measured (lower is better)], th[No filter], th[nftables], th[Our XDP], th[XDP saves]),
-    [Laptop, veth], [ns per dropped packet], [1587], [498–522], [398–399], [*20–24%*],
-    [VM, veth], [ns per dropped packet], [1676], [569–741], [416], [*27–44%*],
-    [VM, network card], [CPU used at 700 kpps], [27.5%], [16.3%], [8.3%], [*49%*],
+  #grid(columns: (1fr, 1fr, 1fr), gutter: 1.1em,
+    [
+      #charttitle[Laptop, veth][ns per dropped packet (lower is better)]
+      #bars((
+        ([1k rules], ((506, amber, [506]), (399, secondary, [399]))),
+        ([10k], ((498, amber, [498]), (398, secondary, [398]))),
+        ([100k], ((522, amber, [522]), (399, secondary, [399]))),
+      ), 760)
+    ],
+    [
+      #charttitle[VM, veth][ns per dropped packet (lower is better)]
+      #bars((
+        ([1k rules], ((569, amber, [569]), (416, secondary, [416]))),
+        ([10k], ((722, amber, [722]), (438, secondary, [438]))),
+        ([100k], ((741, amber, [741]), (416, secondary, [416]))),
+      ), 760)
+    ],
+    [
+      #charttitle[VM, network card][CPU used at 700 kpps (% of 6 vCPUs)]
+      #bars((
+        ([no filter], ((27.5, muted.lighten(40%), [27.5%]),)),
+        ([nftables], ((16.3, amber, [16.3%]),)),
+        ([our XDP], ((8.3, secondary, [8.3%]),)),
+      ), 30, label-width: 2cm)
+    ],
   )
-  #v(0.3em)
-  #small[Ranges: 1k to 100k rules.]
-  #v(0.3em)
+  #v(0.2em)
+  #swatch(amber)[nftables] #h(1em) #swatch(secondary)[our XDP] #h(1em) #small[No filter on veth: 1587 ns (laptop), 1676 ns (VM)]
+  #v(0.5em)
+  #bullet[XDP saves 20–24% per packet on the laptop, 27–44% in the VM, and 49% of the CPU on the network card]
   #bullet[XDP's cost is *flat*: 100k rules cost the same as 1k. nftables gets slower as rules grow.]
   #bullet[Neither filter slows normal traffic or drops legitimate packets during a flood]
-  #bullet[Without any filter, the flood costs 3–4× more CPU: filtering early pays for itself]
 ]
 
 #pagebreak()
@@ -292,17 +329,16 @@ return true;   /* too contended: a flood */
 #slide[What the protection itself costs][
   #grid(columns: (1fr, 1fr), gutter: 1.5em,
     [
-      #text(weight: "bold", fill: secondary)[The once-a-second self-check]
+      #charttitle[The once-a-second self-check][% of one CPU core, no traffic]
+      #bars((
+        ([1k rules], ((0.26, amber, [0.26%]), (0.26, secondary, [0.26%]))),
+        ([10k], ((1.8, amber, [1.8%]), (0.66, secondary, [0.66%]))),
+        ([100k], ((18.0, amber, [18.0%]), (0.84, secondary, [0.84%]))),
+      ), 18)
+      #v(0.2em)
+      #swatch(amber)[check everything] #h(0.8em) #swatch(secondary)[check 4096 / s]
       #v(0.3em)
-      #tbl(
-        columns: (auto, auto, auto),
-        table.header(th[Rules], th[Check everything], th[Check 4096 / s]),
-        [1k], [0.26%], [0.26%],
-        [10k], [1.8%], [0.66%],
-        [100k], [18.0%], [*0.84%*],
-      )
-      #v(0.3em)
-      #small[% of one CPU core with no traffic. Checking all 100k rules every second cost more than XDP saved, so we spread the check: a changed rule is now found within 25 s at 100k.]
+      #small[Checking all 100k rules every second cost more than XDP saved, so we spread the check: a changed rule is now found within 25 s at 100k.]
     ],
     [
       #text(weight: "bold", fill: secondary)[Other costs]

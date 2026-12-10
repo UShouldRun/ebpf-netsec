@@ -1,0 +1,431 @@
+<h1>eBPF presentation guide</h1>
+
+<ul>
+<li><strong>Timing:</strong> no time limit found in the course materials, so timings assume 15 minutes. Scale them if yours differs.</li>
+<li><strong>Speakers:</strong> A, B and C are only a suggestion, based on the reading split in <code>refs/README.md</code>.</li>
+<li><strong>Sources:</strong> <code>[memory]</code> means no source confirmed the point. Don&rsquo;t present those points as certain.</li>
+</ul>
+
+
+<h2>Before you present: slide edits (5 min)</h2>
+
+<table>
+<thead>
+<tr>
+<th> Slide </th>
+<th> Replace </th>
+<th> With </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> 4 </td>
+<td> <code>Observe only</code> </td>
+<td> <code>Mainly observe</code> </td>
+</tr>
+<tr>
+<td> 5 </td>
+<td> <code>≈8.4% web throughput</code> </td>
+<td> <code>≈8.4% web throughput (worst case)</code> </td>
+</tr>
+<tr>
+<td> 5 </td>
+<td> <code>Under 16%, on par w/ AppArmor</code> </td>
+<td> <code>≈17% at most, comparable to AppArmor</code> </td>
+</tr>
+<tr>
+<td> 5 </td>
+<td> <code>None published</code> (twice) </td>
+<td> <code>None comparable found</code> </td>
+</tr>
+<tr>
+<td> 6 </td>
+<td> <code>2.5% of Docker Hub images</code> </td>
+<td> <code>≈2.5% of active Docker Hub repos, per their docs</code> </td>
+</tr>
+<tr>
+<td> 6 </td>
+<td> <code>22 CVEs in two years</code> </td>
+<td> <code>22 bugs in two years</code> </td>
+</tr>
+<tr>
+<td> 6 </td>
+<td> <code>; the the verifier</code> </td>
+<td> <code>: the verifier</code> </td>
+</tr>
+<tr>
+<td> 6 </td>
+<td> <code>as kfuncs multiply</code> </td>
+<td> <code>as helpers multiply</code> </td>
+</tr>
+<tr>
+<td> 7 </td>
+<td> <code>(the gap no surveyed system publishes)</code> </td>
+<td> <code>(a gap we found in the surveyed systems)</code> </td>
+</tr>
+<tr>
+<td> 8 </td>
+<td> <code>35 days from today; 5 working weeks; M6 leaves the final week free for the report and packaging</code> </td>
+<td> <code>5 calendar weeks, ending the week of 30 Nov; week 5 covers artefacts, the report and packaging</code> </td>
+</tr>
+</tbody>
+</table>
+
+
+<h2>The whole talk in three sentences</h2>
+
+<ol>
+<li><strong>The hook is the security decision:</strong> attach where the information you need comes into existence.</li>
+<li><strong>The systems share the same parts:</strong> what separates them is who writes the policy and defines identity, not capability.</li>
+<li><strong>The substrate is itself attack surface:</strong> the verifier is trusted rather than proven, and some attacks need no bug at all.</li>
+</ol>
+
+
+<h2>Never say</h2>
+
+<table>
+<thead>
+<tr>
+<th> Don&rsquo;t say </th>
+<th> Say instead </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> The verifier re-checks maps or runs at runtime </td>
+<td> It checks code once, at load, and never checks later map data </td>
+</tr>
+<tr>
+<td> TCB means proven correct </td>
+<td> &ldquo;Components we will have to <em>assume</em> work as expected&rdquo; (Week 3, p. 5) </td>
+</tr>
+<tr>
+<td> Trusting the verifier is unjustified </td>
+<td> TCB &ldquo;does not mean trust is unwarranted&rdquo; (Week 3, p. 7); the concern is its size and growth </td>
+</tr>
+<tr>
+<td> XDP can only drop </td>
+<td> XDP can drop, pass, bounce out the same NIC (TX) or redirect </td>
+</tr>
+<tr>
+<td> Counters live in the <code>sk_buff</code> </td>
+<td> They live in a map; an <code>sk_buff</code> belongs to one packet, and XDP runs before it exists </td>
+</tr>
+<tr>
+<td> Production systems use a hardened verifier </td>
+<td> All four systems pass the same in-kernel verifier </td>
+</tr>
+<tr>
+<td> Our prototype blocks attacks </td>
+<td> It only detects: a user-space detector raises a flag </td>
+</tr>
+<tr>
+<td> Same bytecode at any hook </td>
+<td> Same machinery; programs are built for a specific hook type </td>
+</tr>
+<tr>
+<td> LSM is the only hook with a verdict </td>
+<td> XDP, tc and socket hooks also return verdicts </td>
+</tr>
+<tr>
+<td> He et al. propose bpfbox-style LSM tools </td>
+<td> They propose <strong>CapBits</strong> and argue it improves on LSM approaches </td>
+</tr>
+<tr>
+<td> Jia et al. discuss <code>bpf_probe_write_user</code> or kfuncs </td>
+<td> They use neither term; that helper example comes from He et al. </td>
+</tr>
+</tbody>
+</table>
+
+
+<h2>Slide by slide</h2>
+
+<h3>1. Title (A, 15 s)</h3>
+
+<p>&ldquo;We surveyed how eBPF can improve network security, and whether eBPF itself can be trusted.&rdquo;</p>
+
+<h3>2. The problem (A, 1 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;Extending the kernel used to force a choice. A kernel module can do anything, but runs with full privilege and must match the exact kernel. Fixed subsystems are safer, but only implement the policies their authors anticipated. eBPF lets you add new logic, but it must be proven safe before it runs. It&rsquo;s a substrate rather than a product: defenses are built on top of it, and it can also be attacked.&rdquo;</p>
+
+<p><strong>Why prove it first?</strong> Kernel code has nothing beneath it to catch errors, and testing only covers the inputs someone thought of.</p>
+
+<h3>3. Execution and safety model (A, 2 min)</h3>
+
+<p><strong>Say:</strong> &ldquo;A program is compiled to bytecode and loaded through the <code>bpf()</code> syscall. The verifier checks it once, then it&rsquo;s JIT-compiled and attached to a hook, where it runs as an event handler. The program keeps nothing between runs, so durable state lives in maps. The verifier checks termination, memory safety and types. It does not check intent or authorization.&rdquo;</p>
+
+<p><strong>The required distinction (brief, p. 33):</strong></p>
+
+<ul>
+<li><strong>Verifier:</strong> is this program safe to run in the kernel?</li>
+<li><strong>Privileges:</strong> who may load and attach it?</li>
+<li>A program can pass the verifier and still be malicious.</li>
+</ul>
+
+
+<table>
+<thead>
+<tr>
+<th> Term </th>
+<th> Meaning </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> Memory check </td>
+<td> Every access must be provably in bounds, so <code>if (ptr + n &gt; data_end)</code> is how the programmer gives the verifier its proof </td>
+</tr>
+<tr>
+<td> Type check </td>
+<td> For example, a map lookup result must be NULL-checked before use </td>
+</tr>
+<tr>
+<td> <code>CAP_BPF</code> </td>
+<td> Narrower than <code>CAP_SYS_ADMIN</code>; paired with <code>CAP_PERFMON</code> for tracing or <code>CAP_NET_ADMIN</code> for networking </td>
+</tr>
+<tr>
+<td> <code>unprivileged_bpf_disabled</code> </td>
+<td> Gates unprivileged use of the <code>bpf()</code> syscall <code>[memory]</code> </td>
+</tr>
+<tr>
+<td> BPF token </td>
+<td> A privileged manager delegates limited BPF rights to a container through a bpffs mount <code>[memory]</code> </td>
+</tr>
+</tbody>
+</table>
+
+
+<h3>4. Hook points (B, 3 min)</h3>
+
+<p><strong>Draw or say the path:</strong></p>
+
+<p><code>driver: XDP → sk_buff allocated → tc ingress → Netfilter (Lab 3 hooks) → socket</code></p>
+
+<p>Each later step knows more about the packet and has already spent more on it.</p>
+
+<p><strong>Say:</strong> &ldquo;An <code>sk_buff</code> is the kernel&rsquo;s metadata structure for one packet. The rule is to attach where the information you need comes into existence.&rdquo;</p>
+
+<ul>
+<li><strong>Use case A, DDoS:</strong> &ldquo;Junk can be identified from header bytes, and cost per packet decides the outcome. XDP drops before the <code>sk_buff</code> is allocated, while tc pays for it first.&rdquo;</li>
+<li><strong>Use case B, container control:</strong> &ldquo;&lsquo;Which container did this?&rsquo; doesn&rsquo;t exist at XDP. XDP is also ingress-only, so an outgoing <code>connect</code> never passes through it. The socket layer has the cgroup context, so that&rsquo;s where the decision goes.&rdquo;</li>
+<li><strong>BPF LSM:</strong> it attaches to the kernel&rsquo;s permission checks and returns allow or deny.</li>
+<li><strong>kprobes and tracepoints:</strong> they sit off the packet path and mainly observe.</li>
+</ul>
+
+
+<h3>5. Security systems (B and C, 2.5 min)</h3>
+
+<table>
+<thead>
+<tr>
+<th> System </th>
+<th> What it does </th>
+<th> Identity </th>
+<th> Key fact </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> Cilium </td>
+<td> Network policy </td>
+<td> Workload labels </td>
+<td> XDP, tc and socket hooks </td>
+</tr>
+<tr>
+<td> Tetragon </td>
+<td> Process and kernel behavior, can enforce </td>
+<td> Process or container from events </td>
+<td> kprobes and tracepoints; policy is YAML </td>
+</tr>
+<tr>
+<td> bpfbox </td>
+<td> Confines one process </td>
+<td> Process </td>
+<td> Under 2000 lines in the kernel; −8.39% vs AppArmor −8.93% in the worst-case logging mode (pp. 10–11) </td>
+</tr>
+<tr>
+<td> BPFContain </td>
+<td> Confines containers </td>
+<td> Container ID </td>
+<td> 38 LSM programs plus a few other hooks (p. 8); default-deny YAML </td>
+</tr>
+</tbody>
+</table>
+
+
+<p><strong>Say:</strong> &ldquo;All four combine hooks, programs, maps and a user-space control plane. Production systems take identity from the orchestration model. Research systems start from the threat model and write policy against kernel boundaries. Our finding is that this difference in policy authorship separates them, not capability.&rdquo;</p>
+
+<p>This finding is your group&rsquo;s own synthesis, so present it that way.</p>
+
+<h3>6. eBPF as attack surface (C, 3 min)</h3>
+
+<p><strong>The key split is what fails and what fixes it:</strong></p>
+
+<table>
+<thead>
+<tr>
+<th> Attack </th>
+<th> What fails </th>
+<th> Fix </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> Over-privileged container (He et al.) </td>
+<td> Nothing: features work as designed </td>
+<td> Privilege layer, not a verifier patch </td>
+</tr>
+<tr>
+<td> Unsafe helper </td>
+<td> Helpers are unverified &ldquo;escape hatches&rdquo; (Jia, pp. 1, 3) </td>
+<td> Restrict or wrap helpers </td>
+</tr>
+<tr>
+<td> Verifier or JIT bug (CVE-2022-23222) </td>
+<td> The analysis is wrong, so unsafe code is accepted </td>
+<td> Patch the kernel </td>
+</tr>
+<tr>
+<td> Malicious loader </td>
+<td> Provenance: a passed program can still be harmful </td>
+<td> Least privilege, signing, audit </td>
+</tr>
+<tr>
+<td> Policy bypass </td>
+<td> TOCTOU: state changes between check and use. Fail-open: lost events go unseen </td>
+<td> Careful hook choice, drop monitoring </td>
+</tr>
+</tbody>
+</table>
+
+
+<p><strong>Say:</strong> &ldquo;Tracing hooks are kernel-wide and aren&rsquo;t limited by UID or PID namespaces (He, pp. 2, 4–5). So a container with these capabilities can read other containers' memory with no kernel bug. Separately, Jia et al. found 22 verifier bugs in 2021–2022 by searching commit logs. They argue that static verification is hard to scale. So the uncomfortable finding is that the verifier is trusted, not proven, and some attacks wouldn&rsquo;t be stopped by a perfect verifier.&rdquo;</p>
+
+<p><strong>Helpers (He, p. 6):</strong></p>
+
+<ul>
+<li><code>bpf_probe_write_user</code>: writes any process&rsquo;s user memory.</li>
+<li><code>bpf_probe_read_user</code>: reads any process&rsquo;s user memory.</li>
+<li><code>bpf_override_return</code>: alters a kernel function&rsquo;s return code.</li>
+<li><code>bpf_send_signal</code>: kills any process.</li>
+<li><code>bpf_map_get_fd_by_id</code>: reaches other programs' maps. Deleting tail-call map entries can paralyze Tetragon or Datadog.</li>
+</ul>
+
+
+<h3>7. Prototype (A or B, 2 min)</h3>
+
+<p><strong>Pipeline:</strong> <code>perf_event samples + tracepoints → ring buffer → user-space detector → flag</code></p>
+
+<p><strong>Say:</strong> &ldquo;Stack sampling tells us what a process is doing. Exec and syscall events tell us what it became. The kernel side only collects. The decision is made in user space and only raises a flag, so a false positive means a false alarm, not a killed process.&rdquo;</p>
+
+<table>
+<thead>
+<tr>
+<th> Term </th>
+<th> Plain meaning </th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td> Rate threshold </td>
+<td> Events per second per binary above a limit </td>
+</tr>
+<tr>
+<td> n-gram </td>
+<td> A sequence of n consecutive events; rare or unseen sequences are suspicious </td>
+</tr>
+<tr>
+<td> z-score </td>
+<td> z = (x − μ) / σ: how many standard deviations a value is from the clean baseline </td>
+</tr>
+<tr>
+<td> FPR </td>
+<td> How often clean behavior is wrongly flagged </td>
+</tr>
+</tbody>
+</table>
+
+
+<p><strong>Course wording (Lab 4, pp. 1, 12, 14):</strong> each rule is a detection hypothesis made of a signal, a time window, a threshold and expected false positives. Thresholds must be &ldquo;justified by context, not copied blindly&rdquo;.</p>
+
+<h3>8. Roadmap (any, 45 s)</h3>
+
+<p><strong>Say:</strong> &ldquo;The milestones follow the brief&rsquo;s six items, each with a validation test: minimal program, telemetry, policy tests, benchmark, threat-model validation and reproducibility.&rdquo;</p>
+
+<p>Don&rsquo;t read the table aloud. Assignment 2 is due 6 December.</p>
+
+<h3>9. Conclusion (any, 30 s)</h3>
+
+<p>Repeat the three sentences at the top, then add: &ldquo;Assignment 2 tests detection with reduced privilege and reports the false-positive rate.&rdquo;</p>
+
+<h2>Likely questions</h2>
+
+<h3>Hooks</h3>
+
+<ul>
+<li><strong>Why not use XDP for everything?</strong> It&rsquo;s cheap partly because it skips work. It has no built-in conntrack or NAT and no process identity. The Lab 3 ESTABLISHED/RELATED rules depend on that kind of state.</li>
+<li><strong>Does XDP stop every DDoS?</strong> No. A packet must physically arrive first (Lab 3, p. 16), so XDP can&rsquo;t help if the upstream link is already saturated. It protects the host&rsquo;s CPU, not the link (our reasoning).</li>
+<li><strong>Is XDP always before the <code>sk_buff</code>?</strong> In native driver mode, yes. Generic mode runs later, after the <code>sk_buff</code> exists <code>[memory]</code>.</li>
+<li><strong>How does this relate to nftables?</strong> Netfilter runs inside the stack with state available, while XDP runs earlier with only the raw frame. Use whichever fits the question being asked.</li>
+<li><strong>Observability or enforcement?</strong> Observing is safer to deploy. Enforcing sits in the path, so false positives and bugs affect availability (brief, p. 33).</li>
+</ul>
+
+
+<h3>Verifier</h3>
+
+<ul>
+<li><strong>Why not use runtime checks?</strong> That&rsquo;s Jia et al.&rsquo;s proposal: safe Rust plus runtime mechanisms. It&rsquo;s a position paper with no evaluated system (p. 6).</li>
+<li><strong>What happens if a bounds check is too short?</strong> The verifier rejects the program at load. It never runs.</li>
+<li><strong>How does a map update avoid re-verification?</strong> Verification doesn&rsquo;t depend on map contents. The program must handle whatever values it reads, so policy can change without a reload.</li>
+<li><strong>What is PREVAIL?</strong> A user-space alternative to the in-kernel verifier (Jia, pp. 1, 4). We didn&rsquo;t read this paper, so don&rsquo;t claim details. The report&rsquo;s &ldquo;machine-checked&rdquo; wording is unverified.</li>
+<li><strong>What is CO-RE?</strong> The kernel ships BTF type descriptions and the compiler leaves field accesses as relocations. libbpf patches in the correct offsets at load, before verification.</li>
+</ul>
+
+
+<h3>Systems</h3>
+
+<ul>
+<li><strong>What do Cilium and Tetragon observe, and when do they enforce?</strong> Cilium works on traffic and identity from labels, so it can decide before a packet reaches the application. Tetragon works on kernel functions and process identity, and can act during the call.</li>
+<li><strong>How does Tetragon enforce with kprobes?</strong> Using <code>bpf_send_signal</code> and <code>bpf_override_return</code> (He, Table 9, p. 11). Its limits and LSM support are <code>[memory]</code>.</li>
+<li><strong>Does Cilium do HTTP filtering in eBPF?</strong> It hands L7 to a proxy <code>[memory]</code>, so don&rsquo;t claim it&rsquo;s purely eBPF.</li>
+<li><strong>Is BPFContain integrated with Docker?</strong> The abstract implies so, but the body uses its own shim and daemon and lists integration as future work (pp. 1, 8, 12).</li>
+<li><strong>How fair is the overhead comparison?</strong> BPFContain was compared with an allow-all AppArmor profile, not a restrictive policy (pp. 10–11). bpfbox&rsquo;s 8.4% is its worst-case mode.</li>
+</ul>
+
+
+<h3>Threat model</h3>
+
+<ul>
+<li><strong>Would CapBits fix the He et al. attacks?</strong> That&rsquo;s their proposal: two bitmaps in <code>task_struct</code> control what a process may use and what may act on it (p. 12). They report under 5% overhead on Cilium, against over 31% CPU for LSM approaches (pp. 12–13).</li>
+<li><strong>How solid is the 2.5%?</strong> It&rsquo;s 2.56% of 343,068 active repositories, based on their documentation, not on running containers (p. 11).</li>
+<li><strong>Why isn&rsquo;t a verifier fix enough?</strong> In the He et al. attack the verifier did its job correctly, so the problem lies elsewhere.</li>
+</ul>
+
+
+<h3>Prototype: the hardest questions</h3>
+
+<ul>
+<li><strong>Doesn&rsquo;t your detector hold the privileges you warn about?</strong> Yes, partly. <code>CAP_BPF</code> + <code>CAP_PERFMON</code> is enough for reads and denial of service, but it blocks <code>bpf_probe_write_user</code> and <code>bpf_map_get_fd_by_id</code> (He, pp. 4–5). It reduces the risk without removing it.</li>
+<li><strong>How do you detect <code>bpf_probe_read_user</code>, when a helper call isn&rsquo;t a syscall?</strong> The report glosses over this. Honest answer: &ldquo;We&rsquo;d watch the <code>bpf()</code> syscall that loads the program, not each helper call. Exactly how to do this is still a design question for Assignment 2.&rdquo; (our reasoning)</li>
+<li><strong>Isn&rsquo;t 100% detection unrealistic?</strong> It only covers replays of known attacks, not unknown ones, which is why FPR is also reported.</li>
+<li><strong>Why a host profiler in a network security course?</strong> A network monitor can&rsquo;t see encrypted content, and detection increasingly combines network and endpoint evidence (Lab 4, p. 14). Applying that to eBPF is our argument, not the lab&rsquo;s.</li>
+<li><strong>You mention an nftables baseline?</strong> The report does (§3.2), but it doesn&rsquo;t fit a detector. Say any such comparison would need its own scope, and don&rsquo;t promise it.</li>
+<li><strong>What&rsquo;s the CPU target?</strong> The slide says under 5% and the report says under 5–10%. Quote &ldquo;under 5%&rdquo; as the goal.</li>
+</ul>
+
+
+<h2>Known report errors (don&rsquo;t repeat them)</h2>
+
+<ul>
+<li>bpfbox &ldquo;2000 kLOC&rdquo; should be 2000 lines.</li>
+<li>The capability split appears as both 5.8 and 5.6, and He et al. say ≥5.6. Don&rsquo;t give a version unless asked; 5.8 is from memory <code>[memory]</code>.</li>
+<li>The report&rsquo;s claim that <code>unprivileged_bpf_disabled</code> governs classic BPF looks wrong <code>[memory]</code>.</li>
+<li>The privilege section has dangling citations [1]–[4].</li>
+<li>bpfbox&rsquo;s system call boundary is claimed in the abstract, but the paper lists it as future work (pp. 9, 11, inference).</li>
+</ul>
+
+
+<h2>If you don&rsquo;t know an answer</h2>
+
+<p>&ldquo;We didn&rsquo;t verify that in our sources, so I don&rsquo;t want to guess. What we can say is&hellip;&rdquo; Then go back to the closest finding above.</p>
